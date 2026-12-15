@@ -3,6 +3,7 @@
 @tailwind utilities;
 
 :root {
+  --font-plus-jakarta: "Plus Jakarta Sans";
   --kivo-forest: #133827;
   --kivo-forest-hover: #1e4b36;
   --kivo-emerald: #1d7a4f;
