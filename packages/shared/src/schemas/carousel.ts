@@ -64,6 +64,17 @@ export const CarouselSlideSchema = z.object({
 
 export type CarouselSlide = z.infer<typeof CarouselSlideSchema>;
 
+export const CanvaRevisionEntrySchema = z.object({
+  id: z.string(),
+  instruction: z.string().min(1).max(2000),
+  targetPages: z.union([z.literal("all"), z.array(z.number().int().min(1).max(20))]),
+  summary: z.string().max(1000),
+  status: z.enum(["completed", "failed"]),
+  createdAt: z.string(),
+});
+
+export type CanvaRevisionEntry = z.infer<typeof CanvaRevisionEntrySchema>;
+
 export const CarouselBlueprintSchema = z.object({
   conceptTitle: z.string().min(2).max(140),
   designTokens: BrandDesignTokensSchema,
@@ -72,6 +83,7 @@ export const CarouselBlueprintSchema = z.object({
   slides: z.array(CarouselSlideSchema).min(3).max(10),
   caption: z.string().min(10).max(2200),
   hashtags: z.array(z.string().min(2).max(50)).max(20).default([]),
+  canvaRevisions: z.array(CanvaRevisionEntrySchema).optional(),
 });
 
 export type CarouselBlueprint = z.infer<typeof CarouselBlueprintSchema>;

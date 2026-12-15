@@ -62,6 +62,11 @@ export async function GET(
       project.canva_thumbnail_url
     );
   }
+  if (Array.isArray(project.canva_export_urls)) {
+    project.canva_export_urls = project.canva_export_urls.map((u: unknown) =>
+      typeof u === "string" ? (toSameOriginMediaUrl(u) ?? u) : u
+    );
+  }
   if (project.type === "video" && project.blueprint_json) {
     const bp = project.blueprint_json as Record<string, unknown>;
     const rewrittenClips = Array.isArray(bp.clips)

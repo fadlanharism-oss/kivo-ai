@@ -6,11 +6,12 @@ import {
   CarouselBriefSchema,
   DEFAULT_BRAND_TOKENS,
   type BrandDesignTokens,
+  type CanvaRevisionEntry,
   type CarouselBlueprint,
 } from "@studio/shared";
 import { workerEnv } from "../lib/env.js";
 import { getSupabaseAdmin, updateRenderJob } from "../lib/supabase.js";
-import { downloadFromR2, prepareImageForVision } from "../lib/r2.js";
+import { downloadFromR2, prepareImageForVision, uploadToR2 } from "../lib/r2.js";
 import { callOpenRouterJson } from "../lib/openrouter.js";
 import {
   createCanvaDesignAndPoll,
@@ -48,6 +49,99 @@ const ALLOWED_CANVA_REPAIR_OPS = new Set([
   "update_fill",
   "insert_fill",
 ]);
+
+const CanvaUserRevisionPlanSchema = z.object({
+  summary: z.string().min(2).max(500),
+  pagesToEdit: z
+    .array(
+      z.object({
+        pageIndex: z.number().int().min(1),
+        operations: z.array(z.record(z.unknown())).max(20),
+      })
+    )
+    .default([]),
+});
+
+const CANVA_DAILY_LIMIT_MESSAGE =
+  "CANVA_DAILY_LIMIT: Akun Canva kamu sudah menyentuh limit harian sehingga tidak bisa melanjutkan pembuatan atau editing desain di Canva saat ini. Tunggu hingga kuota harian Canva di-reset besok, upgrade ke Canva Pro, atau hubungkan akun Canva lain di Dashboard. Naskah & caption tetap tersimpan aman di Kivo.";
+
+function isCanvaDailyLimitError(errMsg: string): boolean {
+  const lower = errMsg.toLowerCase();
+  return (
+    lower.includes("quota_exceeded") ||
+    lower.includes("quota") ||
+    lower.includes("rate limit") ||
+    lower.includes("daily limit") ||
+    lower.includes("limit exceeded") ||
+    lower.includes("too many requests") ||
+    lower.includes("429")
+  );
+}
+
+/**
+ * Mengambil seluruh thumbnail halaman dari desain Canva MCP lalu menyimpannya ke Cloudflare R2
+ * agar semua slide langsung tampil di Kivo Carousel Studio (tidak kedaluwarsa & bebas blokir r2.dev).
+ */
+async function cacheCanvaPagePreviewsToR2(
+  client: Parameters<typeof readCanvaDesign>[0],
+  params: { designId: string; projectId: string }
+): Promise<{ thumbnailUrl: string | null; slidePreviewUrls: string[] }> {
+  try {
+    const readRes = await readCanvaDesign(client, {
+      designId: params.designId,
+      fields: ["thumbnails", "page_metadata"],
+    });
+    const summary = summarizeCanvaPagesForAi(readRes);
+    const pageNums = Object.keys(summary.thumbnailsByPage)
+      .map((n) => Number(n))
+      .filter((n) => Number.isFinite(n) && n >= 1)
+      .sort((a, b) => a - b);
+
+    if (pageNums.length === 0) {
+      return {
+        thumbnailUrl: summary.thumbnailUrl,
+        slidePreviewUrls: summary.thumbnailUrl ? [summary.thumbnailUrl] : [],
+      };
+    }
+
+    const version = Date.now();
+    const cachedUrls: string[] = [];
+    for (const pageNum of pageNums) {
+      const rawUrl = summary.thumbnailsByPage[pageNum];
+      if (!rawUrl) continue;
+      try {
+        const res = await fetch(rawUrl);
+        if (!res.ok) {
+          cachedUrls.push(rawUrl);
+          continue;
+        }
+        const buf = Buffer.from(await res.arrayBuffer());
+        const contentType = res.headers.get("content-type") || "image/png";
+        const ext = contentType.includes("jpeg") || contentType.includes("jpg")
+          ? "jpg"
+          : contentType.includes("webp")
+            ? "webp"
+            : "png";
+        const r2Key = `canva-previews/${params.projectId}/v${version}-slide-${String(pageNum).padStart(2, "0")}.${ext}`;
+        const uploaded = await uploadToR2(r2Key, buf, contentType);
+        cachedUrls.push(uploaded.publicUrl);
+      } catch {
+        cachedUrls.push(rawUrl);
+      }
+    }
+
+    return {
+      thumbnailUrl: cachedUrls[0] ?? summary.thumbnailUrl ?? null,
+      slidePreviewUrls: cachedUrls,
+    };
+  } catch (err) {
+    console.warn(
+      "[canva-mcp] Gagal cache preview semua slide Canva ke R2:",
+      err instanceof Error ? err.message : err
+    );
+    return { thumbnailUrl: null, slidePreviewUrls: [] };
+  }
+}
 
 /**
  * Langkah #5 resmi Canva (`Inspect and Repair`):
@@ -415,6 +509,7 @@ async function executeCanvaMcpDesignGeneration(params: {
   editUrl?: string;
   viewUrl?: string | null;
   thumbnailUrl?: string | null;
+  slidePreviewUrls?: string[];
   note?: string;
 }> {
   const accessToken = await getValidCanvaAccessToken(params.userId);
@@ -676,12 +771,30 @@ async function executeCanvaMcpDesignGeneration(params: {
         }
       }
 
+      // STEP 6: Cache seluruh thumbnail halaman Canva ke R2 agar tampil lengkap di Kivo Studio Viewer
+      let slidePreviewUrls: string[] = [];
+      if (result.designId) {
+        await updateRenderJob(params.renderJobId, {
+          progress_pct: 95,
+          current_step: "Menyinkronkan preview seluruh slide ke Kivo Studio...",
+        });
+        const cached = await cacheCanvaPagePreviewsToR2(client, {
+          designId: result.designId,
+          projectId: params.projectId,
+        });
+        if (cached.slidePreviewUrls.length > 0) {
+          slidePreviewUrls = cached.slidePreviewUrls;
+          finalThumbnailUrl = cached.thumbnailUrl ?? finalThumbnailUrl;
+        }
+      }
+
       return {
         pushed: true,
         designId: result.designId,
         editUrl: result.editUrl,
         viewUrl: result.viewUrl,
         thumbnailUrl: finalThumbnailUrl,
+        slidePreviewUrls,
       };
     } catch (createErr) {
       const errMsg =
@@ -689,20 +802,11 @@ async function executeCanvaMcpDesignGeneration(params: {
       const lower = errMsg.toLowerCase();
       console.warn("[canva-mcp] create-design gagal:", errMsg);
 
-      const isDailyLimit =
-        lower.includes("quota_exceeded") ||
-        lower.includes("quota") ||
-        lower.includes("rate limit") ||
-        lower.includes("daily limit") ||
-        lower.includes("limit exceeded") ||
-        lower.includes("too many requests") ||
-        lower.includes("429");
-
-      if (isDailyLimit) {
+      if (isCanvaDailyLimitError(errMsg)) {
         return {
           pushed: false,
           quotaExceeded: true,
-          note: "CANVA_DAILY_LIMIT: Akun Canva kamu sudah menyentuh limit harian sehingga tidak bisa melanjutkan pembuatan atau editing desain di Canva saat ini. Tunggu hingga kuota harian Canva di-reset besok, upgrade ke Canva Pro, atau hubungkan akun Canva lain di Dashboard. Naskah & caption tetap tersimpan aman di Kivo.",
+          note: CANVA_DAILY_LIMIT_MESSAGE,
         };
       }
 
@@ -1050,6 +1154,9 @@ ${referenceNotes || "-"}`;
       canva_edit_url: canvaOutcome.editUrl ?? null,
       canva_view_url: canvaOutcome.viewUrl ?? null,
       canva_thumbnail_url: canvaOutcome.thumbnailUrl ?? null,
+      ...(canvaOutcome.slidePreviewUrls && canvaOutcome.slidePreviewUrls.length > 0
+        ? { canva_export_urls: canvaOutcome.slidePreviewUrls }
+        : {}),
       status: "ready",
       error_message: canvaWarning ?? canvaOutcome.note ?? null,
     })
@@ -1184,6 +1291,9 @@ export async function processPushToCanvaJob(params: {
       canva_edit_url: outcome.editUrl ?? null,
       canva_view_url: outcome.viewUrl ?? null,
       canva_thumbnail_url: outcome.thumbnailUrl ?? null,
+      ...(outcome.slidePreviewUrls && outcome.slidePreviewUrls.length > 0
+        ? { canva_export_urls: outcome.slidePreviewUrls }
+        : {}),
       status: "ready",
       error_message: outcome.note ?? null,
     })
@@ -1197,5 +1307,432 @@ export async function processPushToCanvaJob(params: {
   });
 }
 
-// Kompatibilitas job lama `rerender_carousel` -> diarahkan ke `processPushToCanvaJob`
-export const processRerenderCarouselJob = processPushToCanvaJob;
+/**
+ * Revisi desain Canva langsung dari chat Kivo (tanpa membuka tab Canva):
+ * Membaca struktur + thumbnail halaman dari Canva MCP, merencanakan operasi `edit-design`
+ * dengan Gemini Vision sesuai instruksi user, commit ke Canva, lalu menyinkronkan ulang
+ * preview seluruh slide langsung ke Kivo Studio Viewer!
+ */
+export async function processEditCanvaDesignJob(params: {
+  renderJobId: string;
+  userId: string;
+  projectId: string;
+  editInstruction: string;
+  targetPageIndices?: number[];
+}): Promise<void> {
+  const supabase = getSupabaseAdmin();
+  const { renderJobId, userId, projectId, editInstruction, targetPageIndices } = params;
+
+  await updateRenderJob(renderJobId, {
+    status: "processing",
+    progress_pct: 15,
+    current_step: "Membuka sesi edit Canva MCP & membaca slide saat ini...",
+    started_at: new Date().toISOString(),
+  });
+
+  const { data: project, error } = await supabase
+    .from("projects")
+    .select("*")
+    .eq("id", projectId)
+    .eq("user_id", userId)
+    .single();
+
+  if (error || !project || !project.canva_design_id) {
+    const errMsg = "Desain Canva belum tersedia untuk direvisi. Buat desain Canva terlebih dahulu.";
+    await supabase
+      .from("projects")
+      .update({ status: "ready", error_message: errMsg })
+      .eq("id", projectId);
+    await updateRenderJob(renderJobId, {
+      status: "failed",
+      progress_pct: 100,
+      current_step: errMsg,
+      error_message: errMsg,
+      finished_at: new Date().toISOString(),
+    });
+    return;
+  }
+
+  const blueprint = project.blueprint_json
+    ? CarouselBlueprintSchema.parse(project.blueprint_json)
+    : null;
+  const designId = String(project.canva_design_id);
+  const accessToken = await getValidCanvaAccessToken(userId);
+  if (!accessToken) {
+    const errMsg = "Akun Canva belum terhubung. Hubungkan Canva di Dashboard terlebih dahulu.";
+    await supabase
+      .from("projects")
+      .update({ status: "ready", error_message: errMsg })
+      .eq("id", projectId);
+    await updateRenderJob(renderJobId, {
+      status: "failed",
+      progress_pct: 100,
+      current_step: errMsg,
+      error_message: errMsg,
+      finished_at: new Date().toISOString(),
+    });
+    return;
+  }
+
+  let brandName = project.title;
+  let logoPublicUrl: string | null = null;
+  if (project.brand_kit_id) {
+    const { data: kit } = await supabase
+      .from("brand_kits")
+      .select("name, logo_r2_key")
+      .eq("id", project.brand_kit_id)
+      .single();
+    if (kit) {
+      brandName = kit.name;
+      if (kit.logo_r2_key && workerEnv.r2PublicBaseUrl) {
+        logoPublicUrl = `${workerEnv.r2PublicBaseUrl}/${kit.logo_r2_key}`;
+      }
+    }
+  }
+
+  const { data: rawAssets } = await supabase
+    .from("media_assets")
+    .select("id, public_url, file_name")
+    .eq("project_id", projectId)
+    .eq("role", "raw_input");
+
+  const appendRevisionHistory = async (entry: CanvaRevisionEntry, nextPatch?: Record<string, unknown>) => {
+    const existing = blueprint?.canvaRevisions || [];
+    const nextBlueprint = blueprint
+      ? { ...blueprint, canvaRevisions: [...existing, entry].slice(-25) }
+      : undefined;
+    await supabase
+      .from("projects")
+      .update({
+        ...(nextBlueprint ? { blueprint_json: nextBlueprint } : {}),
+        ...(nextPatch || {}),
+      })
+      .eq("id", projectId);
+  };
+
+  try {
+    await withCanvaMcpClient(accessToken, async (client) => {
+      const readData = await readCanvaDesign(client, {
+        designId,
+        openTransaction: true,
+        fields: ["design_content", "thumbnails", "page_metadata"],
+        ...(targetPageIndices && targetPageIndices.length > 0
+          ? { pageIndices: targetPageIndices }
+          : {}),
+      });
+
+      const summary = summarizeCanvaPagesForAi(readData);
+      const transactionId = summary.transactionId;
+      if (!transactionId || summary.pagesSummary.length === 0) {
+        throw new Error("Canva tidak membuka transaksi edit atau halaman tidak terbaca.");
+      }
+
+      const lowerInstr = editInstruction.toLowerCase();
+      let logoMediaId: string | null = null;
+      const uploadedRawPhotos: Array<{ mediaId: string; fileName: string }> = [];
+
+      // Upload logo/foto ke Canva hanya jika instruksi user menyebut logo/foto agar revisi cepat
+      if (logoPublicUrl && (lowerInstr.includes("logo") || lowerInstr.includes("brand"))) {
+        logoMediaId = await uploadAssetUrlToCanva(client, {
+          url: logoPublicUrl,
+          name: `${brandName}-logo.png`,
+        }).catch(() => null);
+      }
+      if (
+        (rawAssets || []).length > 0 &&
+        /(foto|gambar|image|photo|ganti visual|tukar)/i.test(lowerInstr)
+      ) {
+        for (const asset of (rawAssets || []).slice(0, 6)) {
+          if (!asset.public_url || !asset.public_url.startsWith("https://")) continue;
+          const mid = await uploadAssetUrlToCanva(client, {
+            url: asset.public_url,
+            name: asset.file_name || "foto-kivo.jpg",
+          }).catch(() => null);
+          if (mid) {
+            uploadedRawPhotos.push({ mediaId: mid, fileName: asset.file_name || "foto.jpg" });
+          }
+        }
+      }
+
+      await updateRenderJob(renderJobId, {
+        progress_pct: 40,
+        current_step: "Gemini Vision menganalisis slide & menyusun operasi revisi...",
+      });
+
+      const visionContent: Array<
+        | { type: "text"; text: string }
+        | { type: "image_url"; image_url: { url: string } }
+      > = [];
+
+      const inspectedPages = summary.pagesSummary.slice(0, 10);
+      for (const pg of inspectedPages) {
+        const thumbUrl = summary.thumbnailsByPage[pg.pageIndex];
+        if (thumbUrl) {
+          try {
+            const resp = await fetch(thumbUrl);
+            if (resp.ok) {
+              const buf = Buffer.from(await resp.arrayBuffer());
+              const prepared = await prepareImageForVision(buf);
+              visionContent.push({
+                type: "text",
+                text: `SLIDE #${pg.pageIndex} (page_id="${pg.pageId ?? ""}", ${pg.dimensions?.width ?? 1080}x${pg.dimensions?.height ?? 1350}px) — ELEMEN:\n${JSON.stringify(pg.elements)}`,
+              });
+              visionContent.push({
+                type: "image_url",
+                image_url: { url: prepared.dataUri },
+              });
+              continue;
+            }
+          } catch {
+            // Fallback teks saja jika thumbnail gagal diunduh
+          }
+        }
+        visionContent.push({
+          type: "text",
+          text: `SLIDE #${pg.pageIndex} (page_id="${pg.pageId ?? ""}") — ELEMEN:\n${JSON.stringify(pg.elements)}`,
+        });
+      }
+
+      const palette = blueprint?.designTokens?.palette;
+      const slideScriptContext = blueprint
+        ? blueprint.slides
+            .map(
+              (s) =>
+                `Slide ${s.slideNumber}: eyebrow="${s.eyebrow || ""}" | headline="${s.headline}" | body="${s.body || ""}" | cta="${s.ctaLabel || ""}"`
+            )
+            .join("\n")
+        : "";
+
+      visionContent.push({
+        type: "text",
+        text: `INSTRUKSI REVISI USER (KERJAKAN DENGAN AKURAT!):
+"${editInstruction}"
+
+TARGET SLIDE: ${targetPageIndices && targetPageIndices.length > 0 ? `HANYA Slide ${targetPageIndices.join(", ")}` : "Semua slide yang relevan dengan instruksi user"}
+BRAND: "${brandName}"
+${palette ? `PALET GSM BRAND: primary=${palette.primary}, secondary=${palette.secondary}, accent=${palette.accent}, background=${palette.background}, surface=${palette.surface}, textPrimary=${palette.textPrimary}` : ""}
+${logoMediaId ? `LOGO PNG RESMI: asset_id="${logoMediaId}"` : ""}
+${uploadedRawPhotos.length > 0 ? `FOTO ASLI USER:\n${uploadedRawPhotos.map((p, i) => `- Foto #${i + 1}: asset_id="${p.mediaId}" (${p.fileName})`).join("\n")}` : ""}
+${slideScriptContext ? `NASKAH SLIDE TERBARU DI COPYBOARD KIVO:\n${slideScriptContext}` : ""}`,
+      });
+
+      let plan: z.infer<typeof CanvaUserRevisionPlanSchema>;
+      try {
+        plan = await callOpenRouterJson({
+          model: workerEnv.models.vision,
+          systemPrompt: `Anda adalah Senior Canva Design Editor yang mengeksekusi permintaan revisi user langsung ke Canva MCP "edit-design".
+Lihat gambar preview slide dan daftar elemen JSON (locator_id, box, text, color) dengan teliti, lalu hasilkan operasi edit-design yang TEPAT untuk memenuhi instruksi user!
+
+FORMAT OPERASI CANVA "edit-design" YANG DIIZINKAN (WAJIB PERSIS):
+- { "type": "replace_text", "locator_id": "<EXACT locatorId>", "text": "..." }
+- { "type": "format_text", "locator_id": "<EXACT locatorId>", "formatting": { "font_size": 52, "line_height": 1.15, "color": "#14261D", "font_weight": "bold", "alignment": "left" } }
+- { "type": "position_element", "locator_id": "<EXACT locatorId>", "top": 120, "left": 60 }
+- { "type": "resize_element", "locator_id": "<EXACT locatorId>", "width": 520, "height": 420, "preserve_aspect_ratio": false } (PENTING: untuk elemen kind="text", HANYA kirim "width", JANGAN kirim "height"!)
+- { "type": "delete_element", "locator_id": "<EXACT locatorId>" }
+- { "type": "layer_element", "locator_id": "<EXACT locatorId>", "position": "front" }
+- { "type": "update_fill", "locator_id": "<EXACT locatorId>", "asset_type": "image", "asset_id": "<EXACT asset_id>", "alt_text": "foto" }
+- { "type": "update_fill", "locator_id": "<EXACT locatorId>", "color": "#F6F7F4" }
+- { "type": "insert_fill", "page_id": "<EXACT pageId>", "asset_type": "image", "asset_id": "<EXACT asset_id>", "alt_text": "logo", "top": 42, "left": 56, "width": 220 }
+
+ATURAN KERAS:
+- WAJIB pakai locator_id dan page_id yang PERSIS dari daftar elemen di atas.
+- Jangan merusak elemen lain yang tidak diminta user.
+- Jika user meminta sinkronisasi teks sesuai Copyboard terbaru, gunakan "replace_text" sesuai NASKAH SLIDE TERBARU.
+- Kembalikan HANYA JSON valid:
+{
+  "summary": "Penjelasan singkat & ramah dalam bahasa Indonesia tentang perubahan yang baru dilakukan",
+  "pagesToEdit": [
+    { "pageIndex": 1, "operations": [ ... ] }
+  ]
+}`,
+          userContent: visionContent,
+          schema: CanvaUserRevisionPlanSchema,
+          temperature: 0.2,
+          context: {
+            userId,
+            projectId,
+            renderJobId,
+            taskName: "canva_inapp_user_revision",
+          },
+        });
+      } catch (aiErr) {
+        await editCanvaDesign(client, {
+          transactionId,
+          finalize: "cancel",
+        }).catch(() => {});
+        throw aiErr;
+      }
+
+      await updateRenderJob(renderJobId, {
+        progress_pct: 68,
+        current_step: "Menerapkan perubahan langsung ke desain Canva...",
+      });
+
+      let appliedOps = 0;
+      for (const pagePlan of plan.pagesToEdit) {
+        const cleanOps = pagePlan.operations
+          .filter(
+            (op) =>
+              typeof op.type === "string" && ALLOWED_CANVA_REPAIR_OPS.has(op.type)
+          )
+          .map((op) => {
+            if (op.type === "resize_element" && typeof op.locator_id === "string") {
+              const targetPage = summary.pagesSummary.find(
+                (p) => p.pageIndex === pagePlan.pageIndex
+              );
+              const el = targetPage?.elements.find(
+                (e) => e.locatorId === op.locator_id
+              );
+              if (el?.kind === "text") {
+                const { height: _omitH, preserve_aspect_ratio: _omitP, ...rest } = op;
+                return rest;
+              }
+            }
+            return op;
+          });
+
+        if (cleanOps.length === 0) continue;
+        try {
+          await editCanvaDesign(client, {
+            transactionId,
+            pageIndex: pagePlan.pageIndex,
+            operations: cleanOps,
+            finalize: "keep_open",
+          });
+          appliedOps += cleanOps.length;
+        } catch (opErr) {
+          console.warn(
+            `[canva-edit] Gagal batch ops slide ${pagePlan.pageIndex}, coba satu per satu:`,
+            opErr instanceof Error ? opErr.message : opErr
+          );
+          for (const singleOp of cleanOps) {
+            try {
+              await editCanvaDesign(client, {
+                transactionId,
+                pageIndex: pagePlan.pageIndex,
+                operations: [singleOp],
+                finalize: "keep_open",
+              });
+              appliedOps += 1;
+            } catch (singleErr) {
+              if (isCanvaDailyLimitError(String(singleErr))) {
+                throw singleErr;
+              }
+            }
+          }
+        }
+      }
+
+      if (appliedOps > 0) {
+        await editCanvaDesign(client, {
+          transactionId,
+          finalize: "commit",
+        });
+      } else {
+        await editCanvaDesign(client, {
+          transactionId,
+          finalize: "cancel",
+        }).catch(() => {});
+      }
+
+      await updateRenderJob(renderJobId, {
+        progress_pct: 88,
+        current_step: "Memperbarui preview semua slide di Kivo Studio...",
+      });
+
+      const cached = await cacheCanvaPagePreviewsToR2(client, {
+        designId,
+        projectId,
+      });
+
+      const finalSummary =
+        appliedOps > 0
+          ? `${plan.summary} (${appliedOps} perubahan diterapkan di Canva).`
+          : `${plan.summary} (Tidak ada elemen yang perlu diubah).`;
+
+      await appendRevisionHistory(
+        {
+          id: `rev-${Date.now()}`,
+          instruction: editInstruction,
+          targetPages:
+            targetPageIndices && targetPageIndices.length > 0
+              ? targetPageIndices
+              : "all",
+          summary: finalSummary,
+          status: "completed",
+          createdAt: new Date().toISOString(),
+        },
+        {
+          status: "ready",
+          error_message: null,
+          ...(cached.thumbnailUrl ? { canva_thumbnail_url: cached.thumbnailUrl } : {}),
+          ...(cached.slidePreviewUrls.length > 0
+            ? { canva_export_urls: cached.slidePreviewUrls }
+            : {}),
+        }
+      );
+
+      await updateRenderJob(renderJobId, {
+        status: "completed",
+        progress_pct: 100,
+        current_step: finalSummary,
+        finished_at: new Date().toISOString(),
+      });
+    });
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const quotaHit = isCanvaDailyLimitError(rawMsg);
+    const userMsg = quotaHit
+      ? CANVA_DAILY_LIMIT_MESSAGE
+      : `Revisi Canva belum berhasil: ${rawMsg}`;
+
+    await appendRevisionHistory(
+      {
+        id: `rev-${Date.now()}`,
+        instruction: editInstruction,
+        targetPages:
+          targetPageIndices && targetPageIndices.length > 0
+            ? targetPageIndices
+            : "all",
+        summary: userMsg.replace(/^CANVA_DAILY_LIMIT:\s*/i, ""),
+        status: "failed",
+        createdAt: new Date().toISOString(),
+      },
+      {
+        status: "ready",
+        error_message: userMsg,
+      }
+    );
+
+    await updateRenderJob(renderJobId, {
+      status: "failed",
+      progress_pct: 100,
+      current_step: quotaHit
+        ? "Limit harian akun Canva tercapai"
+        : "Revisi Canva gagal diterapkan",
+      error_message: userMsg,
+      finished_at: new Date().toISOString(),
+    });
+  }
+}
+
+// Job `rerender_carousel`: jika ada `editInstruction` -> revisi langsung via Canva MCP; jika tidak -> push ulang
+export async function processRerenderCarouselJob(params: {
+  renderJobId: string;
+  userId: string;
+  projectId: string;
+  editInstruction?: string;
+  targetPageIndices?: number[];
+}): Promise<void> {
+  if (params.editInstruction && params.editInstruction.trim().length > 0) {
+    await processEditCanvaDesignJob({
+      renderJobId: params.renderJobId,
+      userId: params.userId,
+      projectId: params.projectId,
+      editInstruction: params.editInstruction.trim(),
+      targetPageIndices: params.targetPageIndices,
+    });
+    return;
+  }
+  await processPushToCanvaJob(params);
+}

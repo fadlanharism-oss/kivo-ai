@@ -47,12 +47,33 @@ export async function GET(
       : [];
     let addedSlides = 0;
 
+    const r2PublicBase = (process.env.R2_PUBLIC_BASE_URL || "").replace(/\/$/, "");
     for (let i = 0; i < canvaExports.length; i++) {
+      const exportUrl = canvaExports[i];
+      if (!exportUrl) continue;
       try {
-        const res = await fetch(canvaExports[i]);
-        if (res.ok) {
-          const buf = Buffer.from(await res.arrayBuffer());
-          zip.file(`canva-export-slide-${String(i + 1).padStart(2, "0")}.png`, buf);
+        let buf: Buffer | null = null;
+        if (exportUrl.startsWith("/api/media/")) {
+          const r2Key = decodeURIComponent(
+            exportUrl.slice("/api/media/".length).split("?")[0]
+          );
+          buf = await downloadObjectFromR2(r2Key);
+        } else if (r2PublicBase && exportUrl.startsWith(`${r2PublicBase}/`)) {
+          const r2Key = decodeURIComponent(
+            exportUrl.slice(r2PublicBase.length + 1).split("?")[0]
+          );
+          buf = await downloadObjectFromR2(r2Key);
+        } else {
+          const res = await fetch(exportUrl);
+          if (res.ok) {
+            buf = Buffer.from(await res.arrayBuffer());
+          }
+        }
+        if (buf) {
+          zip.file(
+            `canva-slide-${String(i + 1).padStart(2, "0")}.png`,
+            buf
+          );
           addedSlides++;
         }
       } catch {

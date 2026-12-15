@@ -86,6 +86,8 @@ export const JobPayloadSchema = z.discriminatedUnion("jobType", [
     renderJobId: z.string().uuid(),
     userId: z.string().uuid(),
     projectId: z.string().uuid(),
+    editInstruction: z.string().min(1).max(2000).optional(),
+    targetPageIndices: z.array(z.number().int().min(1).max(20)).optional(),
   }),
   z.object({
     jobType: z.literal("push_to_canva"),

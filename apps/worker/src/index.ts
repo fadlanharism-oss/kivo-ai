@@ -54,6 +54,8 @@ const worker = new Worker(
           renderJobId: payload.renderJobId,
           userId: payload.userId,
           projectId: payload.projectId,
+          editInstruction: payload.editInstruction,
+          targetPageIndices: payload.targetPageIndices,
         });
         break;
       case "push_to_canva":

@@ -11,16 +11,13 @@ import {
   ArrowLeft,
   Cpu,
   Share2,
-  ExternalLink,
-  Wand2,
   Link2,
-  FileDown,
   Save,
-  Sparkles,
 } from "lucide-react";
 import type { CarouselBlueprint, VideoBlueprint } from "@studio/shared";
 import { AppShell } from "@/components/AppShell";
 import { VideoStudioView } from "@/components/VideoStudioView";
+import { CarouselStudioView } from "@/components/CarouselStudioView";
 
 interface MediaAsset {
   id: string;
@@ -83,8 +80,11 @@ export default function ProjectDetailPage({
     const json: ProjectPayload = await res.json();
     setData(json);
     if (json.project.type === "carousel" && json.project.blueprint_json) {
-      setBlueprint(
-        (prev) => prev ?? (json.project.blueprint_json as CarouselBlueprint)
+      const serverBp = json.project.blueprint_json as CarouselBlueprint;
+      setBlueprint((prev) =>
+        prev
+          ? { ...prev, canvaRevisions: serverBp.canvaRevisions || [] }
+          : serverBp
       );
     }
   }, [id]);
@@ -376,135 +376,23 @@ export default function ProjectDetailPage({
         />
       ) : (
       <>
-      {/* HERO CANVA STUDIO CARD */}
-      <section className="mt-6 rounded-2xl border border-[#E5E9E2] bg-white p-6 shadow-[0_1px_2px_rgba(16,42,30,0.03)]">
-        <div className="grid items-center gap-6 lg:grid-cols-12">
-          <div className="space-y-4 lg:col-span-7">
-            <div className="inline-flex items-center gap-1.5 rounded-full border border-[#D4E4D3] bg-[#EDF4EC] px-3 py-1 text-xs font-bold text-[#1D7A4F]">
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>Kivo × Canva MCP Studio</span>
-            </div>
-            <h2 className="text-xl font-extrabold text-[#14261D]">
-              {data?.project.canva_edit_url
-                ? "Desain Kreatif Baru Sudah Siap di Akun Canva Kamu!"
-                : canvaConnected
-                  ? "Kirim Konsep Ini ke Canva AI ($0 Token Tambahan)"
-                  : "Hubungkan Akun Canva untuk Membuat Desain Editable Otomatis"}
-            </h2>
-            <p className="text-sm leading-relaxed text-[#5B6F64]">
-              {data?.project.canva_edit_url
-                ? "Buka langsung di editor Canva untuk memoles teks, geser layout, atau tambah elemen sesuka hati. Setelah selesai, klik 'Tarik PNG Final' untuk menyimpannya di Kivo."
-                : "Setiap desain dibuat langsung di akun Canva milikmu dengan Gemini Vision QA, dan bebas kamu edit penuh sebelum tayang."}
-            </p>
-
-            <div className="flex flex-wrap items-center gap-2.5 pt-1">
-              {data?.project.canva_edit_url ? (
-                <>
-                  <a
-                    href={data.project.canva_edit_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-2 rounded-xl bg-[#1D7A4F] px-5 py-3 text-xs font-bold text-white shadow-sm transition hover:bg-[#16633F]"
-                  >
-                    <ExternalLink className="h-4 w-4" />
-                    <span>Buka &amp; Edit Langsung di Canva</span>
-                  </a>
-                  <button
-                    onClick={handlePushToCanva}
-                    disabled={busyAction !== null || isBusy}
-                    className="inline-flex items-center gap-2 rounded-xl border border-[#DCE2D9] bg-white px-4 py-3 text-xs font-semibold text-[#14261D] transition hover:bg-[#F6F7F4] disabled:opacity-60"
-                  >
-                    {busyAction === "canva" ? (
-                      <Loader2 className="h-4 w-4 animate-spin text-[#1D7A4F]" />
-                    ) : (
-                      <RefreshCw className="h-4 w-4 text-[#5B6F64]" />
-                    )}
-                    <span>Buat Variasi Baru ($0 AI)</span>
-                  </button>
-                  <button
-                    onClick={handleSyncCanvaExport}
-                    disabled={busyAction !== null || isBusy}
-                    className="inline-flex items-center gap-2 rounded-xl border border-[#CBE0CA] bg-[#EDF4EC] px-4 py-3 text-xs font-bold text-[#1D7A4F] transition hover:bg-[#E1EFE0] disabled:opacity-60"
-                  >
-                    {busyAction === "export" ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <FileDown className="h-4 w-4" />
-                    )}
-                    <span>Tarik PNG Final dari Canva</span>
-                  </button>
-                </>
-              ) : canvaConnected ? (
-                <button
-                  onClick={handlePushToCanva}
-                  disabled={busyAction !== null || isBusy}
-                  className="inline-flex items-center gap-2 rounded-xl bg-[#1D7A4F] px-5 py-3 text-sm font-bold text-white transition hover:bg-[#16633F] disabled:opacity-60"
-                >
-                  {busyAction === "canva" ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Wand2 className="h-4 w-4" />
-                  )}
-                  <span>Buat Desain Baru di Canva Sekarang ($0 AI)</span>
-                </button>
-              ) : (
-                <a
-                  href={`/api/canva/connect?returnTo=${encodeURIComponent(`/projects/${id}`)}`}
-                  className="inline-flex items-center gap-2 rounded-xl bg-[#1D7A4F] px-5 py-3 text-sm font-bold text-white transition hover:bg-[#16633F]"
-                >
-                  <Link2 className="h-4 w-4" />
-                  <span>Hubungkan Akun Canva Sekarang</span>
-                </a>
-              )}
-            </div>
-          </div>
-
-          <div className="lg:col-span-5">
-            {data?.project.canva_thumbnail_url ? (
-              <div className="overflow-hidden rounded-2xl border border-[#E5E9E2] bg-[#F6F7F4] p-2">
-                <img
-                  src={data.project.canva_thumbnail_url}
-                  alt="Preview Desain Canva"
-                  className="max-h-72 w-full rounded-xl object-contain"
-                />
-              </div>
-            ) : (
-              <div className="flex h-52 flex-col items-center justify-center rounded-2xl border border-dashed border-[#D8E0D5] bg-[#F9FAF8] p-6 text-center text-xs text-[#6B7F74]">
-                <Wand2 className="mb-2 h-7 w-7 text-[#1D7A4F]/70" />
-                <span>
-                  Preview desain Canva akan muncul di sini setelah Canva MCP
-                  selesai membuat desain.
-                </span>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {canvaExports.length > 0 && (
-          <div className="mt-6 border-t border-[#EFF2EC] pt-5">
-            <h3 className="mb-3 text-xs font-bold uppercase tracking-wider text-[#1D7A4F]">
-              Hasil Export PNG Terbaru dari Canva ({canvaExports.length} halaman)
-            </h3>
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-6">
-              {canvaExports.map((url, idx) => (
-                <a
-                  key={url}
-                  href={url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="overflow-hidden rounded-xl border border-[#E5E9E2] bg-[#F6F7F4] transition hover:border-[#1D7A4F]"
-                >
-                  <img
-                    src={url}
-                    alt={`Export ${idx + 1}`}
-                    className="aspect-[4/5] w-full object-cover"
-                  />
-                </a>
-              ))}
-            </div>
-          </div>
-        )}
-      </section>
+      <CarouselStudioView
+        projectId={id}
+        canvaConnected={canvaConnected}
+        canvaDesignId={data?.project.canva_design_id ?? null}
+        canvaEditUrl={data?.project.canva_edit_url ?? null}
+        canvaThumbnailUrl={data?.project.canva_thumbnail_url ?? null}
+        canvaExports={canvaExports}
+        blueprint={blueprint}
+        isBusy={isBusy}
+        busyStepText={data?.latestJob?.current_step ?? null}
+        busyProgressPct={data?.latestJob?.progress_pct ?? 10}
+        busyAction={busyAction}
+        onPushToCanva={handlePushToCanva}
+        onSyncCanvaExport={handleSyncCanvaExport}
+        onRefresh={fetchProject}
+        onNotice={setNotice}
+      />
 
       {/* COPYBOARD PER SLIDE & CAPTION */}
       <div className="mt-7 grid gap-6 lg:grid-cols-12">
