@@ -77,6 +77,7 @@ const worker = new Worker(
           renderJobId: payload.renderJobId,
           userId: payload.userId,
           projectId: payload.projectId,
+          editPrompt: payload.editPrompt,
         });
         break;
     }

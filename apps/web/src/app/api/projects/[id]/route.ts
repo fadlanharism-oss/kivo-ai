@@ -105,12 +105,27 @@ export async function GET(
           audioAssetBaseUrl: "/api/audio",
         }
       : undefined;
+    const rewrittenOverlayAssets = Array.isArray(bp.overlayAssets)
+      ? bp.overlayAssets.map((ov) => {
+          const item = ov as Record<string, unknown>;
+          return {
+            ...item,
+            url:
+              typeof item.r2Key === "string" && item.r2Key
+                ? `/api/media/${item.r2Key}`
+                : toSameOriginMediaUrl(
+                    typeof item.url === "string" ? item.url : null
+                  ) ?? item.url,
+          };
+        })
+      : undefined;
     project.blueprint_json = {
       ...bp,
       logoUrl: toSameOriginMediaUrl(
         typeof bp.logoUrl === "string" ? bp.logoUrl : null
       ),
       clips: rewrittenClips,
+      ...(rewrittenOverlayAssets ? { overlayAssets: rewrittenOverlayAssets } : {}),
       ...(rewrittenVoiceover ? { voiceover: rewrittenVoiceover } : {}),
       ...(rewrittenAudioMix ? { audioMix: rewrittenAudioMix } : {}),
     };

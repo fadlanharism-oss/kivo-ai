@@ -5,6 +5,7 @@ import {
   APPROVED_GOOGLE_FONTS,
   BrandDesignTokensSchema,
   DEFAULT_BRAND_TOKENS,
+  DEFAULT_VIDEO_AUDIO_MIX,
   VideoBlueprintSchema,
   VideoBriefSchema,
   computeVideoDurationSec,
@@ -910,13 +911,80 @@ ${clipCatalogText}`,
 /**
  * Re-render MP4 final dari blueprint_json yang sudah diedit user di Live Player ($0 biaya AI!).
  */
+const VideoAiRevisionSchema = z.object({
+  summary: z.string().min(2).max(500),
+  subtitleStyle: z
+    .enum(["bold_pill", "kinetic_pop", "minimal_editorial"])
+    .optional(),
+  transitionStyle: z
+    .enum(["auto_mix", "fade", "slide", "wipe", "flip", "none"])
+    .optional(),
+  bgmPreset: z
+    .enum([
+      "none",
+      "lofi_chill",
+      "upbeat_pop",
+      "energetic_tiktok",
+      "warm_acoustic",
+    ])
+    .optional(),
+  hookOverlay: z
+    .object({
+      eyebrow: z.string().max(60).optional(),
+      headline: z.string().min(1).max(120),
+      subheadline: z.string().max(160).optional(),
+      durationSec: z.number().min(1.5).max(8).optional(),
+    })
+    .optional(),
+  ctaOverlay: z
+    .object({
+      headline: z.string().max(100).optional(),
+      buttonLabel: z.string().min(1).max(60),
+      durationSec: z.number().min(1.5).max(6).optional(),
+    })
+    .optional(),
+  clips: z
+    .array(
+      z.object({
+        sourceAssetId: z.string().min(1),
+        clipRole: z
+          .enum(["talking_head", "b_roll", "product_hero", "closing"])
+          .optional(),
+        trimStartSec: z.number().min(0),
+        trimEndSec: z.number().positive(),
+        muted: z.boolean().optional(),
+        zoomEffect: z
+          .enum(["none", "slow_zoom_in", "slow_zoom_out"])
+          .optional(),
+        overlayBadge: z.string().max(48).optional(),
+      })
+    )
+    .min(1)
+    .max(24)
+    .optional(),
+  captions: z
+    .array(
+      z.object({
+        startSec: z.number().min(0),
+        endSec: z.number().positive(),
+        text: z.string().min(1).max(160),
+        highlightWord: z.string().max(60).optional(),
+      })
+    )
+    .max(120)
+    .optional(),
+  caption: z.string().min(5).max(2200).optional(),
+  hashtags: z.array(z.string().min(2).max(60)).max(20).optional(),
+});
+
 export async function processRerenderVideoJob(params: {
   renderJobId: string;
   userId: string;
   projectId: string;
+  editPrompt?: string;
 }): Promise<void> {
   const supabase = getSupabaseAdmin();
-  const { renderJobId, userId, projectId } = params;
+  const { renderJobId, userId, projectId, editPrompt } = params;
 
   const workDir = path.join(
     workerEnv.tempDir,
@@ -928,7 +996,9 @@ export async function processRerenderVideoJob(params: {
     await updateRenderJob(renderJobId, {
       status: "processing",
       progress_pct: 12,
-      current_step: "Memuat perubahan timeline video ($0 biaya AI)...",
+      current_step: editPrompt
+        ? "AI Video Director sedang merevisi timeline sesuai prompt kamu..."
+        : "Memuat perubahan timeline video ($0 biaya AI)...",
       started_at: new Date().toISOString(),
     });
 
@@ -951,6 +1021,206 @@ export async function processRerenderVideoJob(params: {
     let blueprint = sanitizeVideoBlueprint(
       VideoBlueprintSchema.parse(project.blueprint_json)
     );
+
+    // Jika ada prompt revisi AI dari studio, minta Gemini 4 Hydrogen merevisi EDL secara presisi!
+    let aiRevisionSummary: string | null = null;
+    if (editPrompt && editPrompt.trim().length > 0) {
+      const cleanPrompt = editPrompt.trim();
+      const proxyByAssetId = new Map<string, string>();
+      const roleByAssetId = new Map<
+        string,
+        "talking_head" | "b_roll" | "product_hero" | "closing"
+      >();
+      for (const c of blueprint.clips) {
+        if (!proxyByAssetId.has(c.sourceAssetId)) {
+          proxyByAssetId.set(c.sourceAssetId, c.proxyUrl);
+          roleByAssetId.set(c.sourceAssetId, c.clipRole);
+        }
+      }
+
+      try {
+        const revision = await callOpenRouterJson({
+          model: workerEnv.models.director,
+          systemPrompt: `Anda adalah Senior Short-Form Video Editor untuk Kivo (Reels/TikTok).
+User ingin merevisi video yang sudah ada berdasarkan INSTRUKSI REVISI berikut.
+Ubah HANYA bagian blueprint yang relevan dengan instruksi user (jangan merusak hal lain yang sudah bagus).
+
+ATURAN KERAS:
+1. Jika mengubah "clips", WAJIB hanya memakai "sourceAssetId" yang PERSIS ada di daftar clips saat ini, dan pastikan 0 <= trimStartSec < trimEndSec (durasi tiap klip minimal 1.2 detik).
+2. Jika mengubah "captions" (subtitle), pastikan startSec & endSec berurutan sesuai durasi total video terbaru dan setiap kalimat singkat 3-8 kata dengan 1 kata sorotan di "highlightWord".
+3. Boleh mengubah "hookOverlay", "ctaOverlay", "subtitleStyle" ("bold_pill" | "kinetic_pop" | "minimal_editorial"), "transitionStyle" ("auto_mix" | "fade" | "slide" | "wipe" | "flip" | "none"), "bgmPreset" ("none" | "lofi_chill" | "upbeat_pop" | "energetic_tiktok" | "warm_acoustic"), "caption", atau "hashtags" jika diminta user.
+4. Kembalikan HANYA JSON valid dengan field "summary" (penjelasan singkat bahasa Indonesia apa yang baru direvisi) plus field-field yang diubah.`,
+          userContent: `INSTRUKSI REVISI USER:
+"${cleanPrompt}"
+
+BLUEPRINT VIDEO SAAT INI:
+${JSON.stringify({
+  conceptTitle: blueprint.conceptTitle,
+  subtitleStyle: blueprint.subtitleStyle,
+  transitionStyle: blueprint.transitionStyle,
+  bgmPreset: blueprint.audioMix?.bgmPreset,
+  hookOverlay: blueprint.hookOverlay,
+  ctaOverlay: blueprint.ctaOverlay,
+  clips: blueprint.clips.map((c) => ({
+    sourceAssetId: c.sourceAssetId,
+    clipRole: c.clipRole,
+    trimStartSec: c.trimStartSec,
+    trimEndSec: c.trimEndSec,
+    muted: c.muted,
+    zoomEffect: c.zoomEffect,
+    overlayBadge: c.overlayBadge,
+  })),
+  captions: blueprint.captions.map((cap) => ({
+    startSec: cap.startSec,
+    endSec: cap.endSec,
+    text: cap.text,
+    highlightWord: cap.highlightWord,
+  })),
+  caption: blueprint.caption,
+  hashtags: blueprint.hashtags,
+})}`,
+          schema: VideoAiRevisionSchema,
+          temperature: 0.35,
+          maxTokens: 3800,
+          reasoningEffort: "low",
+          context: {
+            userId,
+            projectId,
+            renderJobId,
+            taskName: "video_ai_revision",
+          },
+        });
+
+        const nextClips =
+          revision.clips && revision.clips.length > 0
+            ? revision.clips
+                .filter((rc) => proxyByAssetId.has(rc.sourceAssetId))
+                .map((rc, i) => ({
+                  id: `clip-rev-${Date.now()}-${i + 1}`,
+                  sourceAssetId: rc.sourceAssetId,
+                  proxyUrl: proxyByAssetId.get(rc.sourceAssetId)!,
+                  clipRole:
+                    rc.clipRole ??
+                    roleByAssetId.get(rc.sourceAssetId) ??
+                    "b_roll",
+                  trimStartSec: rc.trimStartSec,
+                  trimEndSec: rc.trimEndSec,
+                  muted: rc.muted ?? false,
+                  volume: 1,
+                  zoomEffect: rc.zoomEffect ?? "slow_zoom_in",
+                  overlayBadge: rc.overlayBadge ?? "",
+                }))
+            : blueprint.clips;
+
+        const nextCaptions =
+          revision.captions && revision.captions.length > 0
+            ? revision.captions.map((cap, i) => ({
+                id: `cap-rev-${Date.now()}-${i + 1}`,
+                startSec: cap.startSec,
+                endSec: cap.endSec,
+                text: cap.text,
+                highlightWord: cap.highlightWord ?? "",
+              }))
+            : blueprint.captions;
+
+        aiRevisionSummary = revision.summary;
+        const prevRevisions = blueprint.videoRevisions || [];
+
+        blueprint = sanitizeVideoBlueprint({
+          ...blueprint,
+          ...(revision.subtitleStyle ? { subtitleStyle: revision.subtitleStyle } : {}),
+          ...(revision.transitionStyle
+            ? {
+                transitionStyle: revision.transitionStyle,
+                transitionDurationSec:
+                  revision.transitionStyle === "none" ? 0 : 0.35,
+              }
+            : {}),
+          ...(revision.bgmPreset
+            ? {
+                audioMix: {
+                  ...(blueprint.audioMix ?? DEFAULT_VIDEO_AUDIO_MIX),
+                  bgmPreset: revision.bgmPreset,
+                },
+              }
+            : {}),
+          ...(revision.hookOverlay
+            ? {
+                hookOverlay: {
+                  ...blueprint.hookOverlay,
+                  ...revision.hookOverlay,
+                },
+              }
+            : {}),
+          ...(revision.ctaOverlay
+            ? {
+                ctaOverlay: {
+                  ...blueprint.ctaOverlay,
+                  ...revision.ctaOverlay,
+                },
+              }
+            : {}),
+          clips: nextClips.length > 0 ? nextClips : blueprint.clips,
+          captions: nextCaptions,
+          ...(revision.caption ? { caption: revision.caption } : {}),
+          ...(revision.hashtags && revision.hashtags.length > 0
+            ? { hashtags: revision.hashtags }
+            : {}),
+          videoRevisions: [
+            ...prevRevisions,
+            {
+              id: `vrev-${Date.now()}`,
+              instruction: cleanPrompt,
+              summary: revision.summary,
+              status: "completed" as const,
+              createdAt: new Date().toISOString(),
+            },
+          ].slice(-25),
+        });
+
+        await supabase
+          .from("projects")
+          .update({
+            blueprint_json: blueprint,
+            caption: blueprint.caption,
+            hashtags: blueprint.hashtags,
+          })
+          .eq("id", projectId);
+      } catch (revErr) {
+        const msg =
+          revErr instanceof Error ? revErr.message : "Revisi AI gagal";
+        const prevRevisions = blueprint.videoRevisions || [];
+        blueprint = {
+          ...blueprint,
+          videoRevisions: [
+            ...prevRevisions,
+            {
+              id: `vrev-${Date.now()}`,
+              instruction: cleanPrompt,
+              summary: msg,
+              status: "failed" as const,
+              createdAt: new Date().toISOString(),
+            },
+          ].slice(-25),
+        };
+        await supabase
+          .from("projects")
+          .update({
+            blueprint_json: blueprint,
+            status: "ready",
+            error_message: `Revisi AI video belum berhasil: ${msg}`,
+          })
+          .eq("id", projectId);
+        await updateRenderJob(renderJobId, {
+          status: "failed",
+          progress_pct: 100,
+          current_step: "Revisi AI video gagal",
+          error_message: msg,
+          finished_at: new Date().toISOString(),
+        });
+        return;
+      }
+    }
 
     // Jika TTS Voiceover aktif, selalu regenerasi voiceover.mp3 ($0 gratis) agar editan teks,
     // ganti suara (Wanita/Pria), atau kecepatan langsung sinkron ke audio & subtitle!
@@ -1112,9 +1382,31 @@ export async function processRerenderVideoJob(params: {
       }
     }
 
+    // Unduh aset gambar/stiker overlay yang ditambahkan user di studio dari R2
+    const localOverlayAssets = new Map<string, string>();
+    let ovDlIdx = 1;
+    for (const ov of blueprint.overlayAssets || []) {
+      const ovKey = ov.r2Key || extractR2KeyFromUrl(ov.url);
+      if (ovKey) {
+        try {
+          const buf = await downloadFromR2(ovKey);
+          const ext = path.extname(ovKey).toLowerCase() || ".png";
+          const localPath = path.join(workDir, `overlay-${ovDlIdx++}${ext}`);
+          fs.writeFileSync(localPath, buf);
+          localOverlayAssets.set(ov.id, localPath);
+        } catch (ovErr) {
+          console.warn(
+            `[video-rerender] Gagal unduh overlay asset ${ovKey}:`,
+            ovErr instanceof Error ? ovErr.message : ovErr
+          );
+        }
+      }
+    }
+
+    const resLabel = blueprint.exportResolution === "720p" ? "720p" : "1080p";
     await updateRenderJob(renderJobId, {
       progress_pct: 30,
-      current_step: "Remotion merender ulang MP4 sesuai editanmu...",
+      current_step: `Remotion merender MP4 ${resLabel} sesuai editanmu...`,
     });
 
     const finalMp4Path = path.join(workDir, "final-rerender.mp4");
@@ -1124,6 +1416,7 @@ export async function processRerenderVideoJob(params: {
       blueprint,
       outputPath: finalMp4Path,
       localProxyFiles,
+      localOverlayAssets,
       localLogoPath,
       localVoiceoverPath,
       localCustomBgmPath,
@@ -1133,7 +1426,7 @@ export async function processRerenderVideoJob(params: {
           lastPct = mapped;
           void updateRenderJob(renderJobId, {
             progress_pct: Math.min(92, mapped),
-            current_step: `Remotion merender ulang MP4 (${Math.round(p * 100)}%)...`,
+            current_step: `Remotion merender MP4 ${resLabel} (${Math.round(p * 100)}%)...`,
           });
         }
       },
@@ -1188,7 +1481,9 @@ export async function processRerenderVideoJob(params: {
     await updateRenderJob(renderJobId, {
       status: "completed",
       progress_pct: 100,
-      current_step: "Export ulang MP4 selesai!",
+      current_step: aiRevisionSummary
+        ? `Revisi AI & Export MP4 ${resLabel} selesai: ${aiRevisionSummary}`
+        : `Export MP4 ${resLabel} selesai!`,
       finished_at: new Date().toISOString(),
     });
   } finally {

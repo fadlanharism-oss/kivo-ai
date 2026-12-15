@@ -200,6 +200,51 @@ export const VideoCtaOverlaySchema = z.object({
   durationSec: z.number().min(1.5).max(6).default(2.8),
 });
 
+export const VideoExportResolutionSchema = z.enum(["720p", "1080p"]);
+export type VideoExportResolution = z.infer<typeof VideoExportResolutionSchema>;
+
+export const VideoOverlayPositionSchema = z.object({
+  xPct: z.number().min(5).max(95),
+  yPct: z.number().min(5).max(95),
+});
+export type VideoOverlayPosition = z.infer<typeof VideoOverlayPositionSchema>;
+
+export const VideoLayoutPositionsSchema = z.object({
+  hook: VideoOverlayPositionSchema.optional(),
+  subtitle: VideoOverlayPositionSchema.optional(),
+  cta: VideoOverlayPositionSchema.optional(),
+});
+export type VideoLayoutPositions = z.infer<typeof VideoLayoutPositionsSchema>;
+
+export const DEFAULT_VIDEO_LAYOUT_POSITIONS = {
+  hook: { xPct: 50, yPct: 24 },
+  subtitle: { xPct: 50, yPct: 76 },
+  cta: { xPct: 50, yPct: 72 },
+} as const;
+
+export const VideoOverlayAssetSchema = z.object({
+  id: z.string().min(1).max(80),
+  url: z.string().min(1),
+  r2Key: z.string().nullable().optional().default(null),
+  label: z.string().max(80).optional().default("Aset Gambar"),
+  startSec: z.number().min(0).default(0),
+  endSec: z.number().positive().default(3),
+  xPct: z.number().min(5).max(95).default(50),
+  yPct: z.number().min(5).max(95).default(35),
+  widthPct: z.number().min(10).max(90).default(34),
+  opacity: z.number().min(0.1).max(1).default(1),
+});
+export type VideoOverlayAsset = z.infer<typeof VideoOverlayAssetSchema>;
+
+export const VideoRevisionEntrySchema = z.object({
+  id: z.string(),
+  instruction: z.string().min(1).max(2000),
+  summary: z.string().max(1000),
+  status: z.enum(["completed", "failed"]),
+  createdAt: z.string(),
+});
+export type VideoRevisionEntry = z.infer<typeof VideoRevisionEntrySchema>;
+
 export const VideoBlueprintSchema = z.object({
   version: z.literal(1).default(1),
   conceptTitle: z.string().min(2).max(160),
@@ -208,12 +253,16 @@ export const VideoBlueprintSchema = z.object({
   fps: z.number().int().min(24).max(60).default(30),
   width: z.number().int().min(360).max(1920).default(1080),
   height: z.number().int().min(640).max(1920).default(1920),
+  exportResolution: VideoExportResolutionSchema.optional(),
   subtitleStyle: VideoSubtitleStyleSchema.default("bold_pill"),
   transitionStyle: VideoTransitionStyleSchema.optional().default("auto_mix"),
   transitionDurationSec: z.number().min(0).max(0.8).optional().default(0.35),
   designTokens: BrandDesignTokensSchema.default(DEFAULT_BRAND_TOKENS),
   hookOverlay: VideoHookOverlaySchema,
   ctaOverlay: VideoCtaOverlaySchema,
+  layoutPositions: VideoLayoutPositionsSchema.optional(),
+  overlayAssets: z.array(VideoOverlayAssetSchema).max(20).optional(),
+  videoRevisions: z.array(VideoRevisionEntrySchema).max(30).optional(),
   clips: z.array(VideoClipSegmentSchema).min(1).max(24),
   captions: z.array(VideoCaptionItemSchema).max(120).default([]),
   voiceover: VideoVoiceoverSchema.optional().default(DEFAULT_VIDEO_VOICEOVER),
@@ -318,10 +367,35 @@ export function sanitizeVideoBlueprint(input: VideoBlueprint): VideoBlueprint {
     .filter((c) => c.text.length > 0 && c.endSec > c.startSec)
     .sort((a, b) => a.startSec - b.startSec);
 
+  const overlayAssets = Array.isArray(input.overlayAssets)
+    ? input.overlayAssets
+        .map((a, idx) => {
+          const start = Math.min(
+            Math.max(0, Number(a.startSec.toFixed(2))),
+            Math.max(0, totalSec - 0.3)
+          );
+          const end = Math.min(
+            totalSec,
+            Math.max(start + 0.3, Number(a.endSec.toFixed(2)))
+          );
+          return {
+            ...a,
+            id: a.id || `ov-${idx + 1}`,
+            startSec: start,
+            endSec: end,
+            xPct: Math.min(95, Math.max(5, Number(a.xPct.toFixed(1)))),
+            yPct: Math.min(95, Math.max(5, Number(a.yPct.toFixed(1)))),
+            widthPct: Math.min(90, Math.max(10, Number(a.widthPct.toFixed(1)))),
+          };
+        })
+        .filter((a) => a.endSec > a.startSec)
+    : undefined;
+
   return {
     ...input,
     clips,
     captions,
+    ...(overlayAssets ? { overlayAssets } : {}),
     hookOverlay: {
       ...input.hookOverlay,
       durationSec: Math.min(

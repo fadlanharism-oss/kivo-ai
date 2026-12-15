@@ -361,7 +361,7 @@ export default function ProjectDetailPage({
         <VideoStudioView
           key={
             data?.project.blueprint_json
-              ? `loaded-${(data.project.blueprint_json as VideoBlueprint).voiceover?.audioR2Key || "no-vo"}`
+              ? `loaded-${(data.project.blueprint_json as VideoBlueprint).voiceover?.audioR2Key || "no-vo"}-${((data.project.blueprint_json as VideoBlueprint).videoRevisions || []).length}`
               : "empty"
           }
           projectId={id}
@@ -371,6 +371,8 @@ export default function ProjectDetailPage({
           outputVideoUrl={outputVideoAsset?.public_url ?? null}
           outputVideoSizeBytes={outputVideoAsset?.size_bytes ?? null}
           isBusy={isBusy}
+          busyStepText={data?.latestJob?.current_step ?? null}
+          busyProgressPct={data?.latestJob?.progress_pct ?? 10}
           onRefresh={fetchProject}
           onNotice={setNotice}
         />

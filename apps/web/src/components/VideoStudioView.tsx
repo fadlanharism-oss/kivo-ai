@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Player, type PlayerRef } from "@remotion/player";
 import {
   Download,
@@ -30,13 +30,25 @@ import {
   ArrowRight,
   Mic,
   Zap,
+  Move,
+  ImagePlus,
+  Video,
+  Send,
+  CheckCircle2,
+  AlertTriangle,
+  CopyPlus,
+  RotateCcw,
+  Wand2,
 } from "lucide-react";
 import {
   DEFAULT_VIDEO_AUDIO_MIX,
+  DEFAULT_VIDEO_LAYOUT_POSITIONS,
   DEFAULT_VIDEO_VOICEOVER,
   VIDEO_BGM_CATALOG,
   type VideoBgmPreset,
   type VideoBlueprint,
+  type VideoExportResolution,
+  type VideoOverlayAsset,
   type VideoTransitionStyle,
   type VideoTtsVoice,
   computeEffectiveTransitionFrames,
@@ -46,6 +58,7 @@ import {
 } from "@studio/shared";
 import { KivoShortVideo } from "@studio/video-templates";
 import { uploadMediaFile } from "@/lib/client-upload";
+import { VideoClipBlock } from "@/components/VideoClipBlock";
 
 interface VideoStudioViewProps {
   projectId: string;
@@ -53,11 +66,21 @@ interface VideoStudioViewProps {
   outputVideoUrl: string | null;
   outputVideoSizeBytes?: number | null;
   isBusy: boolean;
+  busyStepText?: string | null;
+  busyProgressPct?: number;
   onRefresh: () => Promise<void>;
   onNotice: (msg: string | null) => void;
 }
 
-type InspectorTab = "clips" | "subtitles" | "audio" | "caption";
+type InspectorTab = "ai" | "clips" | "subtitles" | "assets" | "audio" | "caption";
+
+const QUICK_VIDEO_AI_PROMPTS = [
+  "Percepat ritme potongan jadi lebih padat & dinamis ala TikTok",
+  "Buat hook pembuka lebih bikin penasaran dan nendang dalam 3 detik pertama",
+  "Ubah gaya subtitle jadi Kinetic Pop besar dengan bahasa lebih santai & gaul",
+  "Ganti transisi jadi dinamis & musik BGM jadi Energetic TikTok",
+  "Perbaiki alur storytelling subtitle dan buat CTA penutup lebih persuasif",
+];
 
 function formatTimecode(sec: number): string {
   const clamped = Math.max(0, sec);
@@ -66,12 +89,29 @@ function formatTimecode(sec: number): string {
   return `${String(mins).padStart(2, "0")}:${rem.toFixed(1).padStart(4, "0")}`;
 }
 
+function probeLocalVideoDuration(file: File): Promise<number> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const video = document.createElement("video");
+    video.preload = "metadata";
+    const done = (dur: number) => {
+      URL.revokeObjectURL(url);
+      resolve(Number.isFinite(dur) && dur > 0.5 ? dur : 5);
+    };
+    video.onloadedmetadata = () => done(video.duration);
+    video.onerror = () => done(5);
+    video.src = url;
+  });
+}
+
 export function VideoStudioView({
   projectId,
   initialBlueprint,
   outputVideoUrl,
   outputVideoSizeBytes,
   isBusy,
+  busyStepText,
+  busyProgressPct = 10,
   onRefresh,
   onNotice,
 }: VideoStudioViewProps) {
@@ -81,17 +121,49 @@ export function VideoStudioView({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [bgmPreviewPlaying, setBgmPreviewPlaying] = useState(false);
-  const [uploadingBgm, setUploadingBgm] = useState(false);
-  const [activeTab, setActiveTab] = useState<InspectorTab>("clips");
+  const [uploadingMedia, setUploadingMedia] = useState<
+    "clip" | "asset" | "bgm" | null
+  >(null);
+  const [activeTab, setActiveTab] = useState<InspectorTab>("ai");
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
   const [selectedClipIdx, setSelectedClipIdx] = useState<number>(0);
   const [selectedCaptionId, setSelectedCaptionId] = useState<string | null>(null);
+  const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
   const [currentFrame, setCurrentFrame] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [timelineZoom, setTimelineZoom] = useState<1 | 1.5 | 2>(1);
+  const [dragReorderClipIdx, setDragReorderClipIdx] = useState<number | null>(null);
+  const [canvasDragMode, setCanvasDragMode] = useState<boolean>(true);
+  const [activeCanvasDrag, setActiveCanvasDrag] = useState<{
+    label: string;
+    xPct: number;
+    yPct: number;
+    snappedCenter: boolean;
+  } | null>(null);
+  const [marqueeBox, setMarqueeBox] = useState<{
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  } | null>(null);
+  const [aiPrompt, setAiPrompt] = useState("");
+  const [sendingAiPrompt, setSendingAiPrompt] = useState(false);
 
   const playerRef = useRef<PlayerRef | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
   const trackAreaRef = useRef<HTMLDivElement | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  const safeBp = useMemo(
+    () => (blueprint ? sanitizeVideoBlueprint(blueprint) : null),
+    [blueprint]
+  );
+
+  const totalFrames = safeBp ? computeVideoTotalFrames(safeBp) : 300;
+  const totalSec = safeBp ? computeVideoDurationSec(safeBp) : 10;
+  const fps = safeBp?.fps || 30;
+  const currentSec = Math.min(totalSec, currentFrame / fps);
 
   // Sync Remotion Player playhead & play state into Kivo Timeline
   useEffect(() => {
@@ -118,25 +190,19 @@ export function VideoStudioView({
     };
   }, [blueprint !== null]);
 
-  const safeBp = useMemo(
-    () => (blueprint ? sanitizeVideoBlueprint(blueprint) : null),
-    [blueprint]
-  );
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [(safeBp?.videoRevisions || []).length, isBusy]);
 
-  const totalFrames = safeBp ? computeVideoTotalFrames(safeBp) : 300;
-  const totalSec = safeBp ? computeVideoDurationSec(safeBp) : 10;
-  const fps = safeBp?.fps || 30;
-  const currentSec = Math.min(totalSec, currentFrame / fps);
-
-  // Compute exact timeline positions for clips (respecting Remotion transition overlaps)
+  // Exact clip timeline coordinates matching Remotion <TransitionSeries>
   const clipTimelineBlocks = useMemo(() => {
     if (!safeBp) return [];
     const blocks: Array<{
       index: number;
+      id: string;
       startSec: number;
       endSec: number;
       durationSec: number;
-      transitionOverlapSec: number;
     }> = [];
     const transitionFrames = computeEffectiveTransitionFrames(safeBp);
     let cursorFrames = 0;
@@ -148,19 +214,142 @@ export function VideoStudioView({
       );
       const startSec = cursorFrames / safeBp.fps;
       const endSec = (cursorFrames + durFrames) / safeBp.fps;
-      const overlapFrames =
-        i < safeBp.clips.length - 1 ? transitionFrames : 0;
+      const overlapFrames = i < safeBp.clips.length - 1 ? transitionFrames : 0;
       blocks.push({
         index: i,
+        id: clip.id,
         startSec,
         endSec,
         durationSec: durFrames / safeBp.fps,
-        transitionOverlapSec: overlapFrames / safeBp.fps,
       });
       cursorFrames += durFrames - overlapFrames;
     }
     return blocks;
   }, [safeBp]);
+
+  const seekToSec = useCallback(
+    (sec: number) => {
+      const clampedSec = Math.max(0, Math.min(totalSec, sec));
+      const frame = Math.max(
+        0,
+        Math.min(totalFrames - 1, Math.round(clampedSec * fps))
+      );
+      playerRef.current?.seekTo(frame);
+      setCurrentFrame(frame);
+    },
+    [fps, totalFrames, totalSec]
+  );
+
+  const togglePlay = useCallback(() => {
+    if (!playerRef.current) return;
+    if (playerRef.current.isPlaying()) {
+      playerRef.current.pause();
+    } else {
+      playerRef.current.play();
+    }
+  }, []);
+
+  const handleSplitAtPlayhead = useCallback(() => {
+    if (!safeBp) return;
+    const targetBlock = clipTimelineBlocks.find(
+      (b) => currentSec > b.startSec + 0.6 && currentSec < b.endSec - 0.6
+    );
+    if (!targetBlock) {
+      onNotice(
+        "Geser playhead ke tengah sebuah klip video (minimal 0.6 detik dari tepi klip) untuk memotong / Split."
+      );
+      return;
+    }
+    const offsetInClip = currentSec - targetBlock.startSec;
+    setBlueprint((prev) => {
+      if (!prev) return prev;
+      const orig = prev.clips[targetBlock.index];
+      if (!orig) return prev;
+      const splitPoint = Number((orig.trimStartSec + offsetInClip).toFixed(2));
+      if (splitPoint <= orig.trimStartSec + 0.5 || splitPoint >= orig.trimEndSec - 0.5) {
+        return prev;
+      }
+      const firstHalf = { ...orig, trimEndSec: splitPoint };
+      const secondHalf = {
+        ...orig,
+        id: `clip-split-${Date.now()}`,
+        trimStartSec: splitPoint,
+        overlayBadge: "",
+      };
+      const nextClips = [...prev.clips];
+      nextClips.splice(targetBlock.index, 1, firstHalf, secondHalf);
+      return { ...prev, clips: nextClips };
+    });
+    setSelectedClipIdx(targetBlock.index + 1);
+    onNotice(`Klip #${targetBlock.index + 1} berhasil dipotong di ${currentSec.toFixed(1)}s!`);
+  }, [clipTimelineBlocks, currentSec, onNotice, safeBp]);
+
+  const handleDeleteSelected = useCallback(() => {
+    if (!safeBp || selectedKeys.size === 0) return;
+    const clipIdsToDelete = new Set<string>();
+    const capIdsToDelete = new Set<string>();
+    const ovIdsToDelete = new Set<string>();
+
+    selectedKeys.forEach((k) => {
+      if (k.startsWith("clip:")) clipIdsToDelete.add(k.slice(5));
+      else if (k.startsWith("cap:")) capIdsToDelete.add(k.slice(4));
+      else if (k.startsWith("ov:")) ovIdsToDelete.add(k.slice(3));
+    });
+
+    setBlueprint((prev) => {
+      if (!prev) return prev;
+      let nextClips = prev.clips;
+      if (clipIdsToDelete.size > 0) {
+        const remaining = prev.clips.filter((c) => !clipIdsToDelete.has(c.id));
+        if (remaining.length >= 1) {
+          nextClips = remaining;
+        } else {
+          onNotice("Minimal harus tersisa 1 klip video di timeline.");
+        }
+      }
+      const nextCaptions =
+        capIdsToDelete.size > 0
+          ? prev.captions.filter((c) => !capIdsToDelete.has(c.id))
+          : prev.captions;
+      const nextAssets =
+        ovIdsToDelete.size > 0
+          ? (prev.overlayAssets || []).filter((a) => !ovIdsToDelete.has(a.id))
+          : prev.overlayAssets;
+
+      return {
+        ...prev,
+        clips: nextClips,
+        captions: nextCaptions,
+        ...(nextAssets ? { overlayAssets: nextAssets } : {}),
+      };
+    });
+
+    setSelectedKeys(new Set());
+    setSelectedCaptionId(null);
+    setSelectedAssetId(null);
+  }, [onNotice, safeBp, selectedKeys]);
+
+  // Keyboard shortcuts like CapCut / Premiere (Space = Play/Pause, S = Split, Delete = Delete Selected)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.code === "Space") {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.key === "s" || e.key === "S") {
+        e.preventDefault();
+        handleSplitAtPlayhead();
+      } else if (e.key === "Delete" || e.key === "Backspace") {
+        if (selectedKeys.size > 0) {
+          e.preventDefault();
+          handleDeleteSelected();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleDeleteSelected, handleSplitAtPlayhead, selectedKeys.size, togglePlay]);
 
   if (!safeBp) {
     return (
@@ -180,34 +369,169 @@ export function VideoStudioView({
   const activeBp = safeBp;
   const voiceover = activeBp.voiceover ?? DEFAULT_VIDEO_VOICEOVER;
   const audioMix = activeBp.audioMix ?? DEFAULT_VIDEO_AUDIO_MIX;
+  const exportResolution: VideoExportResolution =
+    activeBp.exportResolution ?? "1080p";
   const transitionStyle: VideoTransitionStyle =
     activeBp.transitionStyle ?? "auto_mix";
+  const overlayAssets = activeBp.overlayAssets || [];
+  const videoRevisions = activeBp.videoRevisions || [];
+
+  const hookPos =
+    activeBp.layoutPositions?.hook ?? DEFAULT_VIDEO_LAYOUT_POSITIONS.hook;
+  const subtitlePos =
+    activeBp.layoutPositions?.subtitle ?? DEFAULT_VIDEO_LAYOUT_POSITIONS.subtitle;
+  const ctaPos =
+    activeBp.layoutPositions?.cta ?? DEFAULT_VIDEO_LAYOUT_POSITIONS.cta;
+
   const clampedSelectedClipIdx = Math.min(
     selectedClipIdx,
     Math.max(0, activeBp.clips.length - 1)
   );
   const selectedClip = activeBp.clips[clampedSelectedClipIdx];
+  const selectedAsset =
+    overlayAssets.find((a) => a.id === selectedAssetId) ?? overlayAssets[0] ?? null;
 
-  function seekToSec(sec: number) {
-    const clampedSec = Math.max(0, Math.min(totalSec, sec));
-    const frame = Math.max(
-      0,
-      Math.min(totalFrames - 1, Math.round(clampedSec * fps))
-    );
-    playerRef.current?.seekTo(frame);
-    setCurrentFrame(frame);
+  const hookVisibleNow = currentSec <= activeBp.hookOverlay.durationSec;
+  const ctaStartSec = Math.max(0, totalSec - activeBp.ctaOverlay.durationSec);
+  const ctaVisibleNow = currentSec >= ctaStartSec;
+  const activeCaptionNow = activeBp.captions.find(
+    (c) => currentSec >= c.startSec && currentSec <= c.endSec
+  );
+  const visibleAssetsNow = overlayAssets.filter(
+    (a) => currentSec >= a.startSec && currentSec <= a.endSec
+  );
+
+  function selectTimelineKey(key: string, shiftKey: boolean) {
+    setSelectedKeys((prev) => {
+      if (shiftKey) {
+        const next = new Set(prev);
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        return next;
+      }
+      return new Set([key]);
+    });
   }
 
-  function togglePlay() {
-    if (!playerRef.current) return;
-    if (playerRef.current.isPlaying()) {
-      playerRef.current.pause();
-    } else {
-      playerRef.current.play();
+  function handleDuplicateSelected() {
+    if (selectedKeys.size === 0) return;
+    const firstKey = Array.from(selectedKeys)[0];
+    if (firstKey.startsWith("clip:")) {
+      const id = firstKey.slice(5);
+      const idx = activeBp.clips.findIndex((c) => c.id === id);
+      if (idx === -1) return;
+      const copy = { ...activeBp.clips[idx], id: `clip-dup-${Date.now()}` };
+      setBlueprint((prev) => {
+        if (!prev) return prev;
+        const next = [...prev.clips];
+        next.splice(idx + 1, 0, copy);
+        return { ...prev, clips: next };
+      });
+      setSelectedClipIdx(idx + 1);
+      setSelectedKeys(new Set([`clip:${copy.id}`]));
+    } else if (firstKey.startsWith("cap:")) {
+      const id = firstKey.slice(4);
+      const cap = activeBp.captions.find((c) => c.id === id);
+      if (!cap) return;
+      const dur = Math.max(0.6, cap.endSec - cap.startSec);
+      const nextStart = Math.min(totalSec - 0.5, cap.endSec + 0.1);
+      const copy = {
+        ...cap,
+        id: `cap-dup-${Date.now()}`,
+        startSec: Number(nextStart.toFixed(1)),
+        endSec: Number(Math.min(totalSec, nextStart + dur).toFixed(1)),
+      };
+      setBlueprint((prev) =>
+        prev ? { ...prev, captions: [...prev.captions, copy] } : prev
+      );
+      setSelectedCaptionId(copy.id);
+      setSelectedKeys(new Set([`cap:${copy.id}`]));
+    } else if (firstKey.startsWith("ov:")) {
+      const id = firstKey.slice(3);
+      const ov = overlayAssets.find((a) => a.id === id);
+      if (!ov) return;
+      const copy: VideoOverlayAsset = {
+        ...ov,
+        id: `ov-dup-${Date.now()}`,
+        xPct: Math.min(90, ov.xPct + 5),
+        yPct: Math.min(90, ov.yPct + 5),
+      };
+      setBlueprint((prev) =>
+        prev
+          ? { ...prev, overlayAssets: [...(prev.overlayAssets || []), copy] }
+          : prev
+      );
+      setSelectedAssetId(copy.id);
+      setSelectedKeys(new Set([`ov:${copy.id}`]));
     }
   }
 
+  // Direct Canvas Drag for Hook, Subtitle, CTA, or Overlay Asset!
+  function startCanvasElementDrag(
+    e: React.PointerEvent<HTMLDivElement>,
+    target:
+      | { kind: "hook" | "subtitle" | "cta"; label: string }
+      | { kind: "asset"; assetId: string; label: string }
+  ) {
+    e.stopPropagation();
+    const stage = stageRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+
+    const updatePos = (clientX: number, clientY: number) => {
+      let xPct = ((clientX - rect.left) / rect.width) * 100;
+      let yPct = ((clientY - rect.top) / rect.height) * 100;
+      xPct = Math.max(8, Math.min(92, xPct));
+      yPct = Math.max(8, Math.min(92, yPct));
+
+      // Magnetic center snap at X = 50%
+      const snappedCenter = Math.abs(xPct - 50) <= 2.4;
+      if (snappedCenter) xPct = 50;
+
+      const rx = Number(xPct.toFixed(1));
+      const ry = Number(yPct.toFixed(1));
+
+      setActiveCanvasDrag({
+        label: target.label,
+        xPct: rx,
+        yPct: ry,
+        snappedCenter,
+      });
+
+      setBlueprint((prev) => {
+        if (!prev) return prev;
+        if (target.kind === "asset") {
+          return {
+            ...prev,
+            overlayAssets: (prev.overlayAssets || []).map((a) =>
+              a.id === target.assetId ? { ...a, xPct: rx, yPct: ry } : a
+            ),
+          };
+        }
+        return {
+          ...prev,
+          layoutPositions: {
+            ...(prev.layoutPositions || {}),
+            [target.kind]: { xPct: rx, yPct: ry },
+          },
+        };
+      });
+    };
+
+    updatePos(e.clientX, e.clientY);
+
+    const onMove = (ev: PointerEvent) => updatePos(ev.clientX, ev.clientY);
+    const onUp = () => {
+      setActiveCanvasDrag(null);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
   function handleRulerPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    e.stopPropagation();
     const rect = e.currentTarget.getBoundingClientRect();
     const scrub = (clientX: number) => {
       const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
@@ -217,6 +541,72 @@ export function VideoStudioView({
 
     const onMove = (ev: PointerEvent) => scrub(ev.clientX);
     const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  // Marquee Drag Box Selection across empty timeline area
+  function handleTrackAreaPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    const target = e.target as HTMLElement;
+    if (target.closest("[data-timeline-item='true']") || target.closest("[data-ruler='true']")) {
+      return;
+    }
+    const area = trackAreaRef.current;
+    if (!area) return;
+    const rect = area.getBoundingClientRect();
+    const startX = e.clientX - rect.left;
+    const startY = e.clientY - rect.top;
+    let dragged = false;
+
+    const onMove = (ev: PointerEvent) => {
+      const curX = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
+      const curY = Math.max(0, Math.min(rect.height, ev.clientY - rect.top));
+      if (Math.abs(curX - startX) > 6 || Math.abs(curY - startY) > 6) {
+        dragged = true;
+      }
+      if (!dragged) return;
+      setMarqueeBox({ x1: startX, y1: startY, x2: curX, y2: curY });
+
+      const minSec = (Math.min(startX, curX) / rect.width) * totalSec;
+      const maxSec = (Math.max(startX, curX) / rect.width) * totalSec;
+      const minY = Math.min(startY, curY);
+      const maxY = Math.max(startY, curY);
+
+      // Track vertical bands (approx Y offsets matching track heights):
+      // Ruler: 0-28, Hook: 28-64, Assets: 64-100, Clips: 100-164, Subtitles: 164-204
+      const nextSel = new Set<string>();
+      if (maxY >= 64 && minY <= 100) {
+        for (const ov of overlayAssets) {
+          if (ov.endSec >= minSec && ov.startSec <= maxSec) {
+            nextSel.add(`ov:${ov.id}`);
+          }
+        }
+      }
+      if (maxY >= 100 && minY <= 164) {
+        for (const blk of clipTimelineBlocks) {
+          if (blk.endSec >= minSec && blk.startSec <= maxSec) {
+            nextSel.add(`clip:${blk.id}`);
+          }
+        }
+      }
+      if (maxY >= 164 && minY <= 204) {
+        for (const cap of activeBp.captions) {
+          if (cap.endSec >= minSec && cap.startSec <= maxSec) {
+            nextSel.add(`cap:${cap.id}`);
+          }
+        }
+      }
+      setSelectedKeys(nextSel);
+    };
+
+    const onUp = () => {
+      setMarqueeBox(null);
+      if (!dragged) {
+        setSelectedKeys(new Set());
+      }
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
@@ -238,7 +628,7 @@ export function VideoStudioView({
     if (!initialClip) return;
     const origStart = initialClip.trimStartSec;
     const origEnd = initialClip.trimEndSec;
-    const maxEnd = origEnd + 15;
+    const maxEnd = origEnd + 20;
 
     const onMove = (ev: PointerEvent) => {
       const deltaSec = ((ev.clientX - startX) / widthPx) * totalSec;
@@ -268,39 +658,104 @@ export function VideoStudioView({
     window.addEventListener("pointerup", onUp);
   }
 
-  function startCaptionEdgeDrag(
+  // Drag clip body horizontally across timeline to reorder clips like CapCut!
+  function startClipReorderDrag(
     e: React.PointerEvent<HTMLDivElement>,
-    capIdx: number,
-    edge: "left" | "right"
+    clipIdx: number
+  ) {
+    if ((e.target as HTMLElement).closest("[data-trim-handle='true']")) return;
+    e.stopPropagation();
+    const container = trackAreaRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    const startX = e.clientX;
+    let currentIndex = clipIdx;
+    let moved = false;
+
+    const onMove = (ev: PointerEvent) => {
+      if (!moved && Math.abs(ev.clientX - startX) < 10) return;
+      moved = true;
+      setDragReorderClipIdx(currentIndex);
+      const pointerSec =
+        Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)) * totalSec;
+      const targetIdx = clipTimelineBlocks.findIndex(
+        (b) => pointerSec >= b.startSec && pointerSec <= b.endSec
+      );
+      if (targetIdx !== -1 && targetIdx !== currentIndex) {
+        const fromIdx = currentIndex;
+        currentIndex = targetIdx;
+        setBlueprint((prev) => {
+          if (!prev) return prev;
+          const next = [...prev.clips];
+          const [item] = next.splice(fromIdx, 1);
+          next.splice(targetIdx, 0, item);
+          return { ...prev, clips: next };
+        });
+        setSelectedClipIdx(targetIdx);
+        setDragReorderClipIdx(targetIdx);
+      }
+    };
+    const onUp = () => {
+      setDragReorderClipIdx(null);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  // Drag Subtitle or Overlay Asset: mode = "move" | "left" | "right"
+  function startTimedBlockDrag(
+    e: React.PointerEvent<HTMLDivElement>,
+    kind: "cap" | "ov",
+    itemId: string,
+    mode: "move" | "left" | "right"
   ) {
     e.stopPropagation();
     const container = trackAreaRef.current;
     if (!container) return;
     const widthPx = container.getBoundingClientRect().width;
     const startX = e.clientX;
-    const initialCap = activeBp.captions[capIdx];
-    if (!initialCap) return;
-    const origStart = initialCap.startSec;
-    const origEnd = initialCap.endSec;
+    const orig =
+      kind === "cap"
+        ? activeBp.captions.find((c) => c.id === itemId)
+        : overlayAssets.find((a) => a.id === itemId);
+    if (!orig) return;
+    const origStart = orig.startSec;
+    const origEnd = orig.endSec;
+    const dur = Math.max(0.4, origEnd - origStart);
 
     const onMove = (ev: PointerEvent) => {
       const deltaSec = ((ev.clientX - startX) / widthPx) * totalSec;
+      let nextStart = origStart;
+      let nextEnd = origEnd;
+      if (mode === "move") {
+        nextStart = Math.max(0, Math.min(totalSec - dur, origStart + deltaSec));
+        nextEnd = nextStart + dur;
+      } else if (mode === "left") {
+        nextStart = Math.max(0, Math.min(origEnd - 0.4, origStart + deltaSec));
+      } else {
+        nextEnd = Math.max(origStart + 0.4, Math.min(totalSec, origEnd + deltaSec));
+      }
+      const s = Number(nextStart.toFixed(1));
+      const en = Number(nextEnd.toFixed(1));
+
       setBlueprint((prev) => {
         if (!prev) return prev;
-        const captions = prev.captions.map((c, i) => {
-          if (i !== capIdx) return c;
-          if (edge === "left") {
-            const nextStart = Number(
-              Math.max(0, Math.min(origEnd - 0.4, origStart + deltaSec)).toFixed(1)
-            );
-            return { ...c, startSec: nextStart };
-          }
-          const nextEnd = Number(
-            Math.max(origStart + 0.4, Math.min(totalSec, origEnd + deltaSec)).toFixed(1)
-          );
-          return { ...c, endSec: nextEnd };
-        });
-        return { ...prev, captions };
+        if (kind === "cap") {
+          return {
+            ...prev,
+            captions: prev.captions.map((c) =>
+              c.id === itemId ? { ...c, startSec: s, endSec: en } : c
+            ),
+          };
+        }
+        return {
+          ...prev,
+          overlayAssets: (prev.overlayAssets || []).map((a) =>
+            a.id === itemId ? { ...a, startSec: s, endSec: en } : a
+          ),
+        };
       });
     };
     const onUp = () => {
@@ -325,7 +780,9 @@ export function VideoStudioView({
   }
 
   function addCaptionAtPlayhead() {
-    const startSec = Number(Math.min(Math.max(0, totalSec - 1.5), currentSec).toFixed(1));
+    const startSec = Number(
+      Math.min(Math.max(0, totalSec - 1.5), currentSec).toFixed(1)
+    );
     const endSec = Number(Math.min(totalSec, startSec + 2.0).toFixed(1));
     const newId = `cap-${Date.now()}`;
     setBlueprint((prev) =>
@@ -346,7 +803,130 @@ export function VideoStudioView({
         : prev
     );
     setSelectedCaptionId(newId);
+    setSelectedKeys(new Set([`cap:${newId}`]));
     setActiveTab("subtitles");
+  }
+
+  async function handleAddVideoClip(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    const file = files[0];
+    setUploadingMedia("clip");
+    onNotice(null);
+    try {
+      const [uploaded, rawDur] = await Promise.all([
+        uploadMediaFile(file, "raw_input"),
+        probeLocalVideoDuration(file),
+      ]);
+      const clipId = `clip-add-${Date.now()}`;
+      const trimEnd = Number(Math.max(1.5, Math.min(rawDur, 8)).toFixed(1));
+      setBlueprint((prev) =>
+        prev
+          ? {
+              ...prev,
+              clips: [
+                ...prev.clips,
+                {
+                  id: clipId,
+                  sourceAssetId: clipId,
+                  proxyUrl: `/api/media/${uploaded.r2Key}`,
+                  clipRole: "b_roll",
+                  trimStartSec: 0,
+                  trimEndSec: trimEnd,
+                  muted: true,
+                  volume: 1,
+                  zoomEffect: "slow_zoom_in",
+                  overlayBadge: "",
+                },
+              ],
+            }
+          : prev
+      );
+      setSelectedClipIdx(activeBp.clips.length);
+      setSelectedKeys(new Set([`clip:${clipId}`]));
+      setActiveTab("clips");
+      onNotice(
+        `Klip video "${file.name}" (${trimEnd}s) ditambahkan ke timeline! Klik Simpan Draft atau Export MP4.`
+      );
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : "Upload klip video gagal");
+    } finally {
+      setUploadingMedia(null);
+    }
+  }
+
+  async function handleAddOverlayAsset(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    const file = files[0];
+    setUploadingMedia("asset");
+    onNotice(null);
+    try {
+      const uploaded = await uploadMediaFile(file, "raw_input");
+      const assetId = `ov-${Date.now()}`;
+      const startSec = Number(
+        Math.min(Math.max(0, totalSec - 1), currentSec).toFixed(1)
+      );
+      const endSec = Number(Math.min(totalSec, startSec + 3.5).toFixed(1));
+      const newAsset: VideoOverlayAsset = {
+        id: assetId,
+        url: `/api/media/${uploaded.r2Key}`,
+        r2Key: uploaded.r2Key,
+        label: file.name.replace(/\.[^.]+$/, "").slice(0, 40),
+        startSec,
+        endSec,
+        xPct: 50,
+        yPct: 36,
+        widthPct: 36,
+        opacity: 1,
+      };
+      setBlueprint((prev) =>
+        prev
+          ? { ...prev, overlayAssets: [...(prev.overlayAssets || []), newAsset] }
+          : prev
+      );
+      setSelectedAssetId(assetId);
+      setSelectedKeys(new Set([`ov:${assetId}`]));
+      setActiveTab("assets");
+      setCanvasDragMode(true);
+      onNotice(
+        `Aset "${file.name}" ditambahkan! Kamu bisa langsung geser posisinya di layar video sebelah kiri.`
+      );
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : "Upload aset gambar gagal");
+    } finally {
+      setUploadingMedia(null);
+    }
+  }
+
+  async function handleUploadCustomBgm(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    const file = files[0];
+    setUploadingMedia("bgm");
+    onNotice(null);
+    try {
+      const uploaded = await uploadMediaFile(file, "bgm_audio");
+      stopBgmPreview();
+      setBlueprint((prev) =>
+        prev
+          ? {
+              ...prev,
+              audioMix: {
+                ...(prev.audioMix ?? DEFAULT_VIDEO_AUDIO_MIX),
+                bgmPreset: "custom",
+                bgmCustomUrl: `/api/media/${uploaded.r2Key}`,
+                bgmCustomR2Key: uploaded.r2Key,
+              },
+            }
+          : prev
+      );
+      setActiveTab("audio");
+      onNotice(
+        `Audio BGM "${file.name}" siap diputar di Live Studio! Klik Simpan Draft atau Export MP4.`
+      );
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : "Upload musik BGM gagal");
+    } finally {
+      setUploadingMedia(null);
+    }
   }
 
   function stopBgmPreview() {
@@ -378,37 +958,6 @@ export function VideoStudioView({
     setBgmPreviewPlaying(true);
   }
 
-  async function handleUploadCustomBgm(files: FileList | null) {
-    if (!files || files.length === 0) return;
-    const file = files[0];
-    setUploadingBgm(true);
-    onNotice(null);
-    try {
-      const uploaded = await uploadMediaFile(file, "bgm_audio");
-      stopBgmPreview();
-      setBlueprint((prev) =>
-        prev
-          ? {
-              ...prev,
-              audioMix: {
-                ...(prev.audioMix ?? DEFAULT_VIDEO_AUDIO_MIX),
-                bgmPreset: "custom",
-                bgmCustomUrl: uploaded.publicUrl,
-                bgmCustomR2Key: uploaded.r2Key,
-              },
-            }
-          : prev
-      );
-      onNotice(
-        `Musik BGM "${file.name}" siap diputar di Remotion Studio! Klik Simpan atau Export MP4 ($0) untuk menyimpannya.`
-      );
-    } catch (err) {
-      onNotice(err instanceof Error ? err.message : "Upload musik BGM gagal");
-    } finally {
-      setUploadingBgm(false);
-    }
-  }
-
   async function copyText(key: string, text: string) {
     await navigator.clipboard.writeText(text);
     setCopiedKey(key);
@@ -419,7 +968,7 @@ export function VideoStudioView({
     const res = await fetch(`/api/projects/${projectId}/blueprint`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(safeBp),
+      body: JSON.stringify(activeBp),
     });
     if (!res.ok) {
       const j = await res.json();
@@ -433,7 +982,7 @@ export function VideoStudioView({
     onNotice(null);
     try {
       await saveBlueprint();
-      onNotice("Perubahan timeline, subtitle, & audio berhasil disimpan!");
+      onNotice("Perubahan timeline, posisi canvas, aset, & audio berhasil disimpan!");
     } catch (err) {
       onNotice(err instanceof Error ? err.message : "Gagal menyimpan");
     } finally {
@@ -452,7 +1001,7 @@ export function VideoStudioView({
       const j = await res.json();
       if (!res.ok) throw new Error(j.error || "Gagal memulai export ulang MP4");
       onNotice(
-        "Remotion sedang merender ulang MP4 1080×1920 sesuai editan timeline kamu ($0 biaya AI)..."
+        `Remotion sedang merender MP4 ${exportResolution} (${exportResolution === "720p" ? "720×1280" : "1080×1920"}) sesuai editanmu ($0 biaya AI)...`
       );
       await onRefresh();
     } catch (err) {
@@ -462,12 +1011,39 @@ export function VideoStudioView({
     }
   }
 
+  async function handleSendAiVideoPrompt(customPrompt?: string) {
+    const text = (customPrompt ?? aiPrompt).trim();
+    if (!text || sendingAiPrompt || isBusy) return;
+    setSendingAiPrompt(true);
+    onNotice(null);
+    try {
+      await saveBlueprint();
+      const res = await fetch(`/api/projects/${projectId}/edit-video-ai`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ instruction: text }),
+      });
+      const j = await res.json();
+      if (!res.ok) throw new Error(j.error || "Gagal mengirim revisi AI video");
+      setAiPrompt("");
+      onNotice(
+        "AI Video Director sedang merevisi timeline & merender ulang MP4 sesuai prompt kamu..."
+      );
+      await onRefresh();
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : "Revisi AI gagal");
+    } finally {
+      setSendingAiPrompt(false);
+    }
+  }
+
   const sizeMb =
     outputVideoSizeBytes && outputVideoSizeBytes > 0
       ? `${(outputVideoSizeBytes / (1024 * 1024)).toFixed(1)} MB`
       : null;
 
-  const playheadPercent = totalSec > 0 ? Math.min(100, (currentSec / totalSec) * 100) : 0;
+  const playheadPercent =
+    totalSec > 0 ? Math.min(100, (currentSec / totalSec) * 100) : 0;
   const tickStepSec = totalSec > 35 ? 5 : totalSec > 18 ? 2 : 1;
   const rulerTicks: number[] = [];
   for (let t = 0; t <= Math.ceil(totalSec); t += tickStepSec) {
@@ -477,7 +1053,7 @@ export function VideoStudioView({
 
   return (
     <div className="mt-6 overflow-hidden rounded-2xl border border-[#DCE4DA] bg-white shadow-[0_2px_12px_rgba(16,42,30,0.06)]">
-      {/* TOP STUDIO TOOLBAR */}
+      {/* TOP STUDIO TOOLBAR WITH 720p / 1080p EXPORT DROPDOWN */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#101D17] px-5 py-3 text-white">
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="inline-flex items-center gap-1.5 rounded-full bg-[#B9F36B] px-3 py-1 text-[11px] font-extrabold text-[#133827]">
@@ -485,7 +1061,8 @@ export function VideoStudioView({
             <span>Kivo Remotion Studio</span>
           </div>
           <span className="rounded-lg bg-white/10 px-2.5 py-1 font-mono text-[11px] text-white/80">
-            {safeBp.width}×{safeBp.height} • {safeBp.fps}fps • {totalSec.toFixed(1)}s
+            {exportResolution === "720p" ? "720×1280" : "1080×1920"} • {activeBp.fps}fps •{" "}
+            {totalSec.toFixed(1)}s
           </span>
         </div>
 
@@ -504,19 +1081,44 @@ export function VideoStudioView({
             <span>Simpan Draft</span>
           </button>
 
-          <button
-            type="button"
-            disabled={busyAction !== null || isBusy}
-            onClick={handleRerenderVideo}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#B9F36B] px-3.5 py-1.5 text-xs font-extrabold text-[#133827] transition hover:bg-[#a9e855] disabled:opacity-50"
-          >
-            {busyAction === "rerender" ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <RefreshCw className="h-3.5 w-3.5" />
-            )}
-            <span>Export MP4 Final ($0)</span>
-          </button>
+          {/* Export Resolution Dropdown (default 1080p) */}
+          <div className="flex items-center overflow-hidden rounded-xl border border-[#B9F36B]/50 bg-[#173024]">
+            <select
+              aria-label="Resolusi Ekspor MP4"
+              value={exportResolution}
+              onChange={(e) =>
+                setBlueprint((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        exportResolution: e.target.value as VideoExportResolution,
+                      }
+                    : prev
+                )
+              }
+              className="bg-transparent px-2.5 py-1.5 text-xs font-bold text-[#B9F36B] outline-none"
+            >
+              <option value="1080p" className="bg-[#101D17] text-white">
+                1080p HD (Default)
+              </option>
+              <option value="720p" className="bg-[#101D17] text-white">
+                720p Cepat
+              </option>
+            </select>
+            <button
+              type="button"
+              disabled={busyAction !== null || isBusy}
+              onClick={handleRerenderVideo}
+              className="inline-flex items-center gap-1.5 bg-[#B9F36B] px-3.5 py-1.5 text-xs font-extrabold text-[#133827] transition hover:bg-[#a9e855] disabled:opacity-50"
+            >
+              {busyAction === "rerender" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              <span>Export MP4 ({exportResolution})</span>
+            </button>
+          </div>
 
           {outputVideoUrl && (
             <a
@@ -535,26 +1137,167 @@ export function VideoStudioView({
         </div>
       </div>
 
-      {/* UPPER WORKSPACE: LIVE REMOTION STAGE (LEFT) + TABBED INSPECTOR (RIGHT) */}
+      {/* UPPER WORKSPACE: LIVE 9:16 DRAGGABLE STAGE (LEFT) + TABBED INSPECTOR (RIGHT) */}
       <div className="grid lg:grid-cols-12">
-        {/* LEFT: LIVE 9:16 REMOTION PLAYER + TRANSPORT BAR */}
-        <div className="flex flex-col items-center justify-between border-b border-[#E5E9E2] bg-[#0B1612] p-5 lg:col-span-5 lg:border-b-0 lg:border-r lg:border-white/10">
-          <div className="w-full max-w-[270px] overflow-hidden rounded-2xl border border-white/15 bg-black shadow-2xl">
+        {/* LEFT: LIVE 9:16 REMOTION PLAYER + DIRECT DRAG HANDLES + TRANSPORT */}
+        <div className="flex flex-col items-center justify-between border-b border-[#E5E9E2] bg-[#0B1612] p-4 lg:col-span-5 lg:border-b-0 lg:border-r lg:border-white/10">
+          {/* Canvas Drag Toggle & Reset */}
+          <div className="mb-2.5 flex w-full max-w-[300px] items-center justify-between text-[11px]">
+            <button
+              type="button"
+              onClick={() => setCanvasDragMode((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-bold transition ${
+                canvasDragMode
+                  ? "bg-[#B9F36B]/20 text-[#B9F36B] ring-1 ring-[#B9F36B]/50"
+                  : "bg-white/5 text-white/60 hover:text-white"
+              }`}
+            >
+              <Move className="h-3 w-3" />
+              <span>{canvasDragMode ? "Geser Posisi: AKTIF" : "Geser Posisi: MATI"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setBlueprint((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        layoutPositions: {
+                          hook: { ...DEFAULT_VIDEO_LAYOUT_POSITIONS.hook },
+                          subtitle: { ...DEFAULT_VIDEO_LAYOUT_POSITIONS.subtitle },
+                          cta: { ...DEFAULT_VIDEO_LAYOUT_POSITIONS.cta },
+                        },
+                      }
+                    : prev
+                )
+              }
+              title="Kembalikan posisi Hook, Subtitle, & CTA ke default"
+              className="inline-flex items-center gap-1 rounded-lg bg-white/5 px-2 py-1 text-[10px] font-semibold text-white/70 hover:bg-white/15 hover:text-white"
+            >
+              <RotateCcw className="h-3 w-3" /> Reset Posisi
+            </button>
+          </div>
+
+          {/* 9:16 Stage Container with Direct Draggable Handles */}
+          <div
+            ref={stageRef}
+            className="relative w-full max-w-[275px] overflow-hidden rounded-2xl border border-white/15 bg-black shadow-2xl"
+          >
             <Player
               ref={playerRef}
               component={KivoShortVideo}
-              inputProps={{ blueprint: safeBp }}
+              inputProps={{ blueprint: activeBp }}
               durationInFrames={totalFrames}
-              fps={safeBp.fps}
-              compositionWidth={safeBp.width}
-              compositionHeight={safeBp.height}
+              fps={activeBp.fps}
+              compositionWidth={activeBp.width}
+              compositionHeight={activeBp.height}
               loop
               style={{ width: "100%", aspectRatio: "9 / 16" }}
             />
+
+            {/* Transparent Direct Manipulation Layer over Video Canvas */}
+            {canvasDragMode && (
+              <div className="pointer-events-none absolute inset-0 z-20">
+                {/* Center Snap Guide when dragging near 50% */}
+                {activeCanvasDrag?.snappedCenter && (
+                  <div className="absolute top-0 bottom-0 left-1/2 w-px -translate-x-1/2 border-l border-dashed border-[#B9F36B]" />
+                )}
+
+                {/* Draggable Hook Handle */}
+                {hookVisibleNow && (
+                  <div
+                    onPointerDown={(e) =>
+                      startCanvasElementDrag(e, { kind: "hook", label: "Hook" })
+                    }
+                    style={{ left: `${hookPos.xPct}%`, top: `${hookPos.yPct}%` }}
+                    title="Seret untuk menggeser posisi Hook"
+                    className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 cursor-move rounded-lg border-2 border-dashed border-amber-400/90 bg-amber-500/10 px-3 py-2 transition hover:bg-amber-500/20"
+                  >
+                    <span className="inline-flex items-center gap-1 rounded bg-amber-500 px-1.5 py-0.5 text-[9px] font-extrabold text-black shadow">
+                      <Move className="h-2.5 w-2.5" /> Geser Hook
+                    </span>
+                  </div>
+                )}
+
+                {/* Draggable Subtitle Handle */}
+                {(activeCaptionNow || !ctaVisibleNow) && (
+                  <div
+                    onPointerDown={(e) =>
+                      startCanvasElementDrag(e, {
+                        kind: "subtitle",
+                        label: "Subtitle",
+                      })
+                    }
+                    style={{
+                      left: `${subtitlePos.xPct}%`,
+                      top: `${subtitlePos.yPct}%`,
+                    }}
+                    title="Seret untuk menggeser posisi Subtitle"
+                    className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 cursor-move rounded-lg border-2 border-dashed border-sky-400/90 bg-sky-500/10 px-3 py-1.5 transition hover:bg-sky-500/20"
+                  >
+                    <span className="inline-flex items-center gap-1 rounded bg-sky-400 px-1.5 py-0.5 text-[9px] font-extrabold text-black shadow">
+                      <Move className="h-2.5 w-2.5" /> Geser Subtitle
+                    </span>
+                  </div>
+                )}
+
+                {/* Draggable CTA Handle */}
+                {ctaVisibleNow && (
+                  <div
+                    onPointerDown={(e) =>
+                      startCanvasElementDrag(e, { kind: "cta", label: "CTA" })
+                    }
+                    style={{ left: `${ctaPos.xPct}%`, top: `${ctaPos.yPct}%` }}
+                    title="Seret untuk menggeser posisi CTA"
+                    className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 cursor-move rounded-lg border-2 border-dashed border-[#B9F36B] bg-[#B9F36B]/10 px-3 py-2 transition hover:bg-[#B9F36B]/20"
+                  >
+                    <span className="inline-flex items-center gap-1 rounded bg-[#B9F36B] px-1.5 py-0.5 text-[9px] font-extrabold text-[#133827] shadow">
+                      <Move className="h-2.5 w-2.5" /> Geser CTA
+                    </span>
+                  </div>
+                )}
+
+                {/* Draggable Overlay Assets / Stickers */}
+                {visibleAssetsNow.map((asset) => (
+                  <div
+                    key={asset.id}
+                    onPointerDown={(e) => {
+                      setSelectedAssetId(asset.id);
+                      setActiveTab("assets");
+                      startCanvasElementDrag(e, {
+                        kind: "asset",
+                        assetId: asset.id,
+                        label: asset.label || "Aset",
+                      });
+                    }}
+                    style={{
+                      left: `${asset.xPct}%`,
+                      top: `${asset.yPct}%`,
+                      width: `${asset.widthPct}%`,
+                    }}
+                    title={`Seret untuk geser ${asset.label}`}
+                    className="pointer-events-auto absolute aspect-square -translate-x-1/2 -translate-y-1/2 cursor-move rounded-lg border-2 border-dashed border-fuchsia-400 bg-fuchsia-500/10 transition hover:bg-fuchsia-500/20"
+                  >
+                    <span className="absolute -top-4 left-1/2 -translate-x-1/2 whitespace-nowrap rounded bg-fuchsia-500 px-1.5 py-0.5 text-[9px] font-bold text-white shadow">
+                      {asset.label}
+                    </span>
+                  </div>
+                ))}
+
+                {/* Live Drag Coordinates Pill */}
+                {activeCanvasDrag && (
+                  <div className="absolute top-2 left-1/2 -translate-x-1/2 rounded-full bg-black/85 px-2.5 py-1 font-mono text-[10px] font-bold text-[#B9F36B] shadow">
+                    {activeCanvasDrag.label}: X {activeCanvasDrag.xPct}% • Y{" "}
+                    {activeCanvasDrag.yPct}%
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Custom Studio Transport Controls */}
-          <div className="mt-4 flex w-full max-w-[360px] items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-white">
+          <div className="mt-3.5 flex w-full max-w-[340px] items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-white">
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -567,7 +1310,7 @@ export function VideoStudioView({
               <button
                 type="button"
                 onClick={togglePlay}
-                title={isPlaying ? "Pause" : "Play"}
+                title={isPlaying ? "Pause (Space)" : "Play (Space)"}
                 className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#B9F36B] text-[#133827] transition hover:bg-[#a9e855]"
               >
                 {isPlaying ? (
@@ -598,16 +1341,17 @@ export function VideoStudioView({
           </div>
         </div>
 
-        {/* RIGHT: TABBED STUDIO INSPECTOR */}
+        {/* RIGHT: TABBED STUDIO INSPECTOR (INCLUDING AI REVISION PROMPT!) */}
         <div className="flex flex-col bg-white lg:col-span-7">
-          {/* Inspector Tabs */}
           <div className="flex items-center gap-1 overflow-x-auto border-b border-[#E5E9E2] bg-[#FAFBF9] px-4 pt-2.5">
             {(
               [
-                { id: "clips", label: `Klip (${safeBp.clips.length})`, icon: Scissors },
-                { id: "subtitles", label: `Subtitle & Hook (${safeBp.captions.length})`, icon: Type },
-                { id: "audio", label: "Audio, TTS & SFX", icon: Sliders },
-                { id: "caption", label: "Caption Sosmed", icon: FileText },
+                { id: "ai", label: "Revisi AI", icon: Wand2 },
+                { id: "clips", label: `Klip (${activeBp.clips.length})`, icon: Scissors },
+                { id: "subtitles", label: `Subtitle (${activeBp.captions.length})`, icon: Type },
+                { id: "assets", label: `Aset (${overlayAssets.length})`, icon: ImagePlus },
+                { id: "audio", label: "Audio & TTS", icon: Sliders },
+                { id: "caption", label: "Caption", icon: FileText },
               ] as const
             ).map((tab) => {
               const Icon = tab.icon;
@@ -617,7 +1361,7 @@ export function VideoStudioView({
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-t-xl border-b-2 px-3.5 py-2 text-xs font-bold transition ${
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-t-xl border-b-2 px-3 py-2 text-xs font-bold transition ${
                     active
                       ? "border-[#1D7A4F] bg-white text-[#133827]"
                       : "border-transparent text-[#5B6F64] hover:text-[#14261D]"
@@ -630,8 +1374,131 @@ export function VideoStudioView({
             })}
           </div>
 
-          {/* Inspector Content Area */}
           <div className="flex-1 overflow-y-auto p-5" style={{ maxHeight: 500 }}>
+            {/* TAB 0: REVISI AI VIDEO PROMPT */}
+            {activeTab === "ai" && (
+              <div className="flex h-full flex-col justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-[#14261D]">
+                    Revisi Video Ulang dengan Prompt AI
+                  </h3>
+                  <p className="mt-0.5 text-[11px] text-[#6B7F74]">
+                    Perintahkan AI Video Director untuk memotong ulang tempo, mengganti hook,
+                    memperbaiki subtitle, transisi, atau musik — lalu Kivo otomatis sinkron TTS &amp; render MP4 baru.
+                  </p>
+                </div>
+
+                {/* Chat Thread */}
+                <div className="max-h-60 space-y-2.5 overflow-y-auto rounded-xl border border-[#E5E9E2] bg-[#F9FAF8] p-3.5">
+                  {videoRevisions.length === 0 && !isBusy ? (
+                    <div className="space-y-2.5">
+                      <div className="rounded-xl border border-[#E2EAE0] bg-white p-3 text-xs leading-relaxed text-[#2E4338]">
+                        Tulis prompt revisi di bawah atau pilih salah satu perintah cepat ini:
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {QUICK_VIDEO_AI_PROMPTS.map((p) => (
+                          <button
+                            key={p}
+                            type="button"
+                            disabled={sendingAiPrompt || isBusy}
+                            onClick={() => handleSendAiVideoPrompt(p)}
+                            className="rounded-xl border border-[#D4E4D3] bg-[#EDF4EC] px-2.5 py-1.5 text-left text-[11px] font-semibold text-[#165A3A] transition hover:bg-[#DFF0DD] disabled:opacity-50"
+                          >
+                            + {p}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      {videoRevisions.map((rev) => (
+                        <div key={rev.id} className="space-y-1.5">
+                          <div className="flex justify-end">
+                            <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-[#133827] px-3 py-2 text-xs text-white">
+                              {rev.instruction}
+                            </div>
+                          </div>
+                          <div className="flex justify-start">
+                            <div
+                              className={`max-w-[90%] rounded-2xl rounded-tl-sm border px-3 py-2 text-xs ${
+                                rev.status === "completed"
+                                  ? "border-[#D4E4D3] bg-white text-[#14261D]"
+                                  : "border-red-200 bg-red-50 text-red-900"
+                              }`}
+                            >
+                              <div className="mb-0.5 flex items-center gap-1 text-[10px] font-bold">
+                                {rev.status === "completed" ? (
+                                  <>
+                                    <CheckCircle2 className="h-3 w-3 text-[#1D7A4F]" />
+                                    <span className="text-[#1D7A4F]">
+                                      Timeline direvisi &amp; dirender
+                                    </span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <AlertTriangle className="h-3 w-3 text-red-600" />
+                                    <span className="text-red-700">Gagal</span>
+                                  </>
+                                )}
+                              </div>
+                              <p>{rev.summary}</p>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                      {isBusy && (
+                        <div className="flex items-center gap-2 rounded-xl border border-[#CBE0CA] bg-[#EDF4EC] px-3 py-2 text-xs font-semibold text-[#165A3A]">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#1D7A4F]" />
+                          <span>
+                            {busyStepText || "AI sedang merevisi video..."} (
+                            {busyProgressPct}%)
+                          </span>
+                        </div>
+                      )}
+                    </>
+                  )}
+                  <div ref={chatEndRef} />
+                </div>
+
+                {/* Prompt Input */}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleSendAiVideoPrompt();
+                  }}
+                  className="flex items-end gap-2"
+                >
+                  <textarea
+                    rows={2}
+                    value={aiPrompt}
+                    disabled={sendingAiPrompt || isBusy}
+                    onChange={(e) => setAiPrompt(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        void handleSendAiVideoPrompt();
+                      }
+                    }}
+                    placeholder='Tulis instruksi edit ulang untuk AI (mis. "Potong video jadi 15 detik super cepat, ganti hook lebih bikin penasaran, subtitle Kinetic Pop")...'
+                    className="flex-1 resize-none rounded-xl border border-[#DCE2D9] bg-[#F9FAF8] px-3 py-2 text-xs text-[#14261D] outline-none focus:border-[#1D7A4F] focus:bg-white disabled:opacity-50"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!aiPrompt.trim() || sendingAiPrompt || isBusy}
+                    className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-[#1D7A4F] px-4 text-xs font-bold text-white transition hover:bg-[#16633F] disabled:opacity-50"
+                  >
+                    {sendingAiPrompt ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Send className="h-3.5 w-3.5" />
+                    )}
+                    <span>Revisi AI</span>
+                  </button>
+                </form>
+              </div>
+            )}
+
+            {/* TAB 1: CLIPS INSPECTOR */}
             {activeTab === "clips" && selectedClip && (
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -643,8 +1510,8 @@ export function VideoStudioView({
                       </span>
                     </h3>
                     <p className="text-[11px] text-[#6B7F74]">
-                      Klik blok klip di timeline bawah untuk berganti klip, atau
-                      geser tepi blok untuk memotong durasi secara visual.
+                      Geser klip di timeline bawah untuk ubah urutan, atau seret
+                      tepi kiri/kanan klip untuk trim.
                     </p>
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -652,16 +1519,16 @@ export function VideoStudioView({
                       type="button"
                       disabled={clampedSelectedClipIdx === 0}
                       onClick={() => moveClip(clampedSelectedClipIdx, -1)}
-                      title="Geser urutan ke kiri"
+                      title="Pindah ke kiri"
                       className="rounded-lg border border-[#DCE2D9] bg-white p-1.5 text-[#14261D] hover:bg-[#EDF4EC] disabled:opacity-40"
                     >
                       <ArrowLeft className="h-3.5 w-3.5" />
                     </button>
                     <button
                       type="button"
-                      disabled={clampedSelectedClipIdx === safeBp.clips.length - 1}
+                      disabled={clampedSelectedClipIdx === activeBp.clips.length - 1}
                       onClick={() => moveClip(clampedSelectedClipIdx, 1)}
-                      title="Geser urutan ke kanan"
+                      title="Pindah ke kanan"
                       className="rounded-lg border border-[#DCE2D9] bg-white p-1.5 text-[#14261D] hover:bg-[#EDF4EC] disabled:opacity-40"
                     >
                       <ArrowRight className="h-3.5 w-3.5" />
@@ -669,7 +1536,6 @@ export function VideoStudioView({
                   </div>
                 </div>
 
-                {/* Clip Trim & Effects Controls */}
                 <div className="grid gap-3 rounded-xl border border-[#E5E9E2] bg-[#FAFBF9] p-4 sm:grid-cols-2">
                   <div>
                     <label className="mb-1 block text-[11px] font-semibold text-[#2E4338]">
@@ -702,10 +1568,9 @@ export function VideoStudioView({
                             : prev
                         );
                       }}
-                      className="w-full rounded-xl border border-[#DCE2D9] bg-white px-3 py-2 font-mono text-xs text-[#14261D] outline-none focus:border-[#1D7A4F]"
+                      className="w-full rounded-xl border border-[#DCE2D9] bg-white px-3 py-2 font-mono text-xs text-[#14261D]"
                     />
                   </div>
-
                   <div>
                     <label className="mb-1 block text-[11px] font-semibold text-[#2E4338]">
                       Akhir Potong (detik) • Durasi{" "}
@@ -737,17 +1602,16 @@ export function VideoStudioView({
                             : prev
                         );
                       }}
-                      className="w-full rounded-xl border border-[#DCE2D9] bg-white px-3 py-2 font-mono text-xs text-[#14261D] outline-none focus:border-[#1D7A4F]"
+                      className="w-full rounded-xl border border-[#DCE2D9] bg-white px-3 py-2 font-mono text-xs text-[#14261D]"
                     />
                   </div>
-
                   <div>
                     <label className="mb-1 block text-[11px] font-semibold text-[#2E4338]">
-                      Badge Layar Klip (Opsional)
+                      Badge Layar Klip
                     </label>
                     <input
                       value={selectedClip.overlayBadge || ""}
-                      placeholder="mis. STEP 1, BEFORE, HASIL"
+                      placeholder="mis. STEP 1, BEFORE"
                       onChange={(e) =>
                         setBlueprint((prev) =>
                           prev
@@ -762,10 +1626,9 @@ export function VideoStudioView({
                             : prev
                         )
                       }
-                      className="w-full rounded-xl border border-[#DCE2D9] bg-white px-3 py-2 text-xs text-[#14261D] outline-none focus:border-[#1D7A4F]"
+                      className="w-full rounded-xl border border-[#DCE2D9] bg-white px-3 py-2 text-xs text-[#14261D]"
                     />
                   </div>
-
                   <div>
                     <label className="mb-1 block text-[11px] font-semibold text-[#2E4338]">
                       Efek Kamera (Zoom)
@@ -792,17 +1655,16 @@ export function VideoStudioView({
                             : prev
                         )
                       }
-                      className="w-full rounded-xl border border-[#DCE2D9] bg-white px-3 py-2 text-xs font-medium text-[#14261D] outline-none focus:border-[#1D7A4F]"
+                      className="w-full rounded-xl border border-[#DCE2D9] bg-white px-3 py-2 text-xs font-medium text-[#14261D]"
                     >
                       <option value="none">Diam (Statis)</option>
                       <option value="slow_zoom_in">Slow Zoom In</option>
                       <option value="slow_zoom_out">Slow Zoom Out</option>
                     </select>
                   </div>
-
                   <div className="flex items-center justify-between rounded-xl border border-[#E5E9E2] bg-white px-3 py-2 sm:col-span-2">
                     <span className="text-xs font-semibold text-[#14261D]">
-                      Audio Asli Rekaman Klip #{clampedSelectedClipIdx + 1}
+                      Audio Asli Klip #{clampedSelectedClipIdx + 1}
                     </span>
                     <button
                       type="button"
@@ -820,7 +1682,7 @@ export function VideoStudioView({
                             : prev
                         )
                       }
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold ${
                         selectedClip.muted
                           ? "border border-[#DCE2D9] bg-[#F9FAF8] text-[#6B7F74]"
                           : "bg-[#EDF4EC] text-[#1D7A4F]"
@@ -839,10 +1701,9 @@ export function VideoStudioView({
                   </div>
                 </div>
 
-                {/* Global Transition Selector */}
                 <div className="rounded-xl border border-[#E5E9E2] bg-white p-4">
                   <label className="mb-1.5 block text-xs font-bold text-[#14261D]">
-                    Gaya Transisi Antar Klip (Remotion Transitions)
+                    Gaya Transisi Antar Klip
                   </label>
                   <select
                     value={transitionStyle}
@@ -858,11 +1719,9 @@ export function VideoStudioView({
                           : prev
                       );
                     }}
-                    className="w-full rounded-xl border border-[#DCE2D9] bg-[#F9FAF8] px-3 py-2 text-xs font-medium text-[#14261D] outline-none focus:border-[#1D7A4F] focus:bg-white"
+                    className="w-full rounded-xl border border-[#DCE2D9] bg-[#F9FAF8] px-3 py-2 text-xs font-medium text-[#14261D]"
                   >
-                    <option value="auto_mix">
-                      Dinamis Otomatis (Slide + Fade + Wipe)
-                    </option>
+                    <option value="auto_mix">Dinamis Otomatis (Slide + Fade + Wipe)</option>
                     <option value="slide">Slide Geser Halus</option>
                     <option value="fade">Crossfade Sinematik</option>
                     <option value="wipe">Wipe Sapu Cepat</option>
@@ -873,9 +1732,9 @@ export function VideoStudioView({
               </div>
             )}
 
+            {/* TAB 2: SUBTITLES & HOOK */}
             {activeTab === "subtitles" && (
               <div className="space-y-4">
-                {/* Subtitle Visual Style */}
                 <div className="grid gap-2.5 sm:grid-cols-3">
                   {(
                     [
@@ -884,7 +1743,7 @@ export function VideoStudioView({
                       ["minimal_editorial", "Minimal Editorial", "Kartu putih bersih"],
                     ] as const
                   ).map(([val, label, desc]) => {
-                    const active = safeBp.subtitleStyle === val;
+                    const active = activeBp.subtitleStyle === val;
                     return (
                       <button
                         key={val}
@@ -900,25 +1759,20 @@ export function VideoStudioView({
                             : "border-[#E5E9E2] bg-[#FAFBF9] hover:border-[#C7D2C5]"
                         }`}
                       >
-                        <div className="text-xs font-bold text-[#14261D]">
-                          {label}
-                        </div>
-                        <div className="mt-0.5 text-[10px] text-[#6B7F74]">
-                          {desc}
-                        </div>
+                        <div className="text-xs font-bold text-[#14261D]">{label}</div>
+                        <div className="mt-0.5 text-[10px] text-[#6B7F74]">{desc}</div>
                       </button>
                     );
                   })}
                 </div>
 
-                {/* Hook & CTA */}
                 <div className="grid gap-2.5 rounded-xl border border-[#E5E9E2] bg-[#FAFBF9] p-3.5 sm:grid-cols-2">
                   <div>
                     <label className="mb-1 block text-[11px] font-semibold text-[#2E4338]">
                       Label Hook (Eyebrow)
                     </label>
                     <input
-                      value={safeBp.hookOverlay.eyebrow || ""}
+                      value={activeBp.hookOverlay.eyebrow || ""}
                       onChange={(e) =>
                         setBlueprint((prev) =>
                           prev
@@ -940,7 +1794,7 @@ export function VideoStudioView({
                       Headline Hook Pembuka
                     </label>
                     <input
-                      value={safeBp.hookOverlay.headline}
+                      value={activeBp.hookOverlay.headline}
                       onChange={(e) =>
                         setBlueprint((prev) =>
                           prev
@@ -962,7 +1816,7 @@ export function VideoStudioView({
                       Judul Penutup (CTA)
                     </label>
                     <input
-                      value={safeBp.ctaOverlay.headline || ""}
+                      value={activeBp.ctaOverlay.headline || ""}
                       onChange={(e) =>
                         setBlueprint((prev) =>
                           prev
@@ -984,7 +1838,7 @@ export function VideoStudioView({
                       Tombol CTA Penutup
                     </label>
                     <input
-                      value={safeBp.ctaOverlay.buttonLabel}
+                      value={activeBp.ctaOverlay.buttonLabel}
                       onChange={(e) =>
                         setBlueprint((prev) =>
                           prev
@@ -1003,11 +1857,10 @@ export function VideoStudioView({
                   </div>
                 </div>
 
-                {/* Timed Captions List */}
                 <div>
                   <div className="mb-2 flex items-center justify-between">
                     <h4 className="text-xs font-bold text-[#14261D]">
-                      Daftar Baris Subtitle (Klik untuk loncat playhead)
+                      Daftar Subtitle (Klik loncat playhead • Geser di layar kiri untuk pindah posisi)
                     </h4>
                     <button
                       type="button"
@@ -1019,13 +1872,14 @@ export function VideoStudioView({
                   </div>
 
                   <div className="space-y-2">
-                    {safeBp.captions.map((cap, idx) => {
+                    {activeBp.captions.map((cap, idx) => {
                       const isSel = selectedCaptionId === cap.id;
                       return (
                         <div
                           key={cap.id}
                           onClick={() => {
                             setSelectedCaptionId(cap.id);
+                            setSelectedKeys(new Set([`cap:${cap.id}`]));
                             seekToSec(cap.startSec);
                           }}
                           className={`grid cursor-pointer items-center gap-2 rounded-xl border p-2 transition sm:grid-cols-12 ${
@@ -1144,9 +1998,151 @@ export function VideoStudioView({
               </div>
             )}
 
+            {/* TAB 3: OVERLAY ASSETS / STICKERS */}
+            {activeTab === "assets" && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-[#14261D]">
+                      Aset Gambar / Stiker Overlay ({overlayAssets.length})
+                    </h3>
+                    <p className="text-[11px] text-[#6B7F74]">
+                      Unggah foto produk PNG, stiker promo, atau badge — lalu geser
+                      langsung di layar video sebelah kiri.
+                    </p>
+                  </div>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#1D7A4F] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#16633F]">
+                    {uploadingMedia === "asset" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <ImagePlus className="h-3.5 w-3.5" />
+                    )}
+                    <span>+ Tambah Aset PNG/JPG</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      className="hidden"
+                      onChange={(e) => handleAddOverlayAsset(e.target.files)}
+                    />
+                  </label>
+                </div>
+
+                {overlayAssets.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-[#D8E0D5] bg-[#FAFBF9] p-6 text-center text-xs text-[#6B7F74]">
+                    Belum ada aset overlay. Klik <strong>+ Tambah Aset PNG/JPG</strong>{" "}
+                    untuk menempelkan gambar/stiker di atas video.
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {selectedAsset && (
+                      <div className="rounded-xl border border-[#CBE0CA] bg-[#EDF4EC]/50 p-4 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-2.5">
+                            <img
+                              src={selectedAsset.url}
+                              alt={selectedAsset.label}
+                              className="h-10 w-10 rounded-lg border border-[#DCE2D9] bg-white object-contain p-0.5"
+                            />
+                            <div>
+                              <div className="text-xs font-bold text-[#14261D]">
+                                {selectedAsset.label}
+                              </div>
+                              <div className="font-mono text-[10px] text-[#5B6F64]">
+                                Posisi X {selectedAsset.xPct}% • Y {selectedAsset.yPct}% •{" "}
+                                {selectedAsset.startSec}s–{selectedAsset.endSec}s
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setBlueprint((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      overlayAssets: (prev.overlayAssets || []).filter(
+                                        (a) => a.id !== selectedAsset.id
+                                      ),
+                                    }
+                                  : prev
+                              )
+                            }
+                            className="rounded-lg border border-red-200 bg-white px-2.5 py-1 text-[11px] font-bold text-red-600 hover:bg-red-50"
+                          >
+                            Hapus Aset
+                          </button>
+                        </div>
+
+                        <div className="grid gap-3 sm:grid-cols-2">
+                          <div>
+                            <div className="mb-1 flex justify-between text-[11px] font-semibold text-[#2E4338]">
+                              <span>Ukuran Lebar</span>
+                              <span>{selectedAsset.widthPct}%</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={12}
+                              max={85}
+                              step={1}
+                              value={selectedAsset.widthPct}
+                              onChange={(e) =>
+                                setBlueprint((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        overlayAssets: (prev.overlayAssets || []).map(
+                                          (a) =>
+                                            a.id === selectedAsset.id
+                                              ? { ...a, widthPct: Number(e.target.value) }
+                                              : a
+                                        ),
+                                      }
+                                    : prev
+                                )
+                              }
+                              className="w-full accent-[#1D7A4F]"
+                            />
+                          </div>
+                          <div>
+                            <div className="mb-1 flex justify-between text-[11px] font-semibold text-[#2E4338]">
+                              <span>Transparansi (Opacity)</span>
+                              <span>{Math.round((selectedAsset.opacity ?? 1) * 100)}%</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0.2}
+                              max={1}
+                              step={0.05}
+                              value={selectedAsset.opacity ?? 1}
+                              onChange={(e) =>
+                                setBlueprint((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        overlayAssets: (prev.overlayAssets || []).map(
+                                          (a) =>
+                                            a.id === selectedAsset.id
+                                              ? { ...a, opacity: Number(e.target.value) }
+                                              : a
+                                        ),
+                                      }
+                                    : prev
+                                )
+                              }
+                              className="w-full accent-[#1D7A4F]"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* TAB 4: AUDIO & TTS */}
             {activeTab === "audio" && (
               <div className="space-y-4">
-                {/* Voiceover TTS */}
                 <div className="rounded-xl border border-[#E5E9E2] bg-[#FAFBF9] p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
@@ -1154,7 +2150,7 @@ export function VideoStudioView({
                         Suara Narator AI (Edge Neural TTS • Gratis)
                       </h4>
                       <p className="text-[11px] text-[#6B7F74]">
-                        Otomatis membacakan subtitle &amp; sinkron ke layar saat Export MP4.
+                        Otomatis membacakan subtitle &amp; sinkron saat Export MP4.
                       </p>
                     </div>
                     <button
@@ -1209,7 +2205,6 @@ export function VideoStudioView({
                       <option value="en_female">Ava — English Female</option>
                       <option value="en_male">Andrew — English Male</option>
                     </select>
-
                     <select
                       value={String(voiceover.speed)}
                       disabled={!voiceover.enabled}
@@ -1236,11 +2231,10 @@ export function VideoStudioView({
                   </div>
                 </div>
 
-                {/* BGM & SFX */}
                 <div className="rounded-xl border border-[#E5E9E2] bg-white p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h4 className="text-xs font-bold text-[#14261D]">
-                      Musik Latar (BGM) &amp; Sound Effects (Auto-Ducking)
+                      Musik Latar (BGM) &amp; Sound Effects
                     </h4>
                     <button
                       type="button"
@@ -1301,7 +2295,6 @@ export function VideoStudioView({
                       <button
                         type="button"
                         onClick={toggleBgmPreview}
-                        title={bgmPreviewPlaying ? "Stop" : "Dengar preview BGM"}
                         className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[#DCE2D9] bg-white text-[#1D7A4F] hover:bg-[#EDF4EC]"
                       >
                         {bgmPreviewPlaying ? (
@@ -1313,10 +2306,10 @@ export function VideoStudioView({
                     )}
 
                     <label
-                      title="Upload musik MP3/WAV sendiri"
+                      title="Upload MP3/WAV sendiri"
                       className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-[#DCE2D9] bg-white text-[#5B6F64] hover:border-[#1D7A4F] hover:text-[#1D7A4F]"
                     >
-                      {uploadingBgm ? (
+                      {uploadingMedia === "bgm" ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin text-[#1D7A4F]" />
                       ) : (
                         <Upload className="h-3.5 w-3.5" />
@@ -1332,10 +2325,8 @@ export function VideoStudioView({
 
                   <div className="mt-4 grid gap-4 sm:grid-cols-2">
                     <div>
-                      <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-[#2E4338]">
-                        <span className="flex items-center gap-1">
-                          <Music className="h-3 w-3 text-[#1D7A4F]" /> Volume BGM
-                        </span>
+                      <div className="mb-1 flex justify-between text-[11px] font-semibold text-[#2E4338]">
+                        <span>Volume BGM</span>
                         <span>{Math.round(audioMix.bgmVolume * 100)}%</span>
                       </div>
                       <input
@@ -1358,12 +2349,12 @@ export function VideoStudioView({
                               : prev
                           )
                         }
-                        className="w-full accent-[#1D7A4F] disabled:opacity-40"
+                        className="w-full accent-[#1D7A4F]"
                       />
                     </div>
                     <div>
-                      <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-[#2E4338]">
-                        <span>Volume SFX (Whoosh/Pop/Chime)</span>
+                      <div className="mb-1 flex justify-between text-[11px] font-semibold text-[#2E4338]">
+                        <span>Volume SFX</span>
                         <span>{Math.round(audioMix.sfxVolume * 100)}%</span>
                       </div>
                       <input
@@ -1386,7 +2377,7 @@ export function VideoStudioView({
                               : prev
                           )
                         }
-                        className="w-full accent-[#1D7A4F] disabled:opacity-40"
+                        className="w-full accent-[#1D7A4F]"
                       />
                     </div>
                   </div>
@@ -1394,6 +2385,7 @@ export function VideoStudioView({
               </div>
             )}
 
+            {/* TAB 5: CAPTION */}
             {activeTab === "caption" && (
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
@@ -1405,7 +2397,7 @@ export function VideoStudioView({
                     onClick={() =>
                       copyText(
                         "caption",
-                        [safeBp.caption, "", safeBp.hashtags.join(" ")]
+                        [activeBp.caption, "", activeBp.hashtags.join(" ")]
                           .join("\n")
                           .trim()
                       )
@@ -1418,23 +2410,23 @@ export function VideoStudioView({
                       </>
                     ) : (
                       <>
-                        <Copy className="h-3.5 w-3.5" /> Copy Caption
+                        <Copy className="h-3.5 w-3.5" /> Copy
                       </>
                     )}
                   </button>
                 </div>
                 <textarea
                   rows={8}
-                  value={safeBp.caption}
+                  value={activeBp.caption}
                   onChange={(e) =>
                     setBlueprint((prev) =>
                       prev ? { ...prev, caption: e.target.value } : prev
                     )
                   }
-                  className="w-full rounded-xl border border-[#DCE2D9] bg-[#F9FAF8] p-3 text-xs leading-relaxed text-[#14261D] outline-none focus:border-[#1D7A4F] focus:bg-white"
+                  className="w-full rounded-xl border border-[#DCE2D9] bg-[#F9FAF8] p-3 text-xs leading-relaxed text-[#14261D]"
                 />
                 <div className="flex flex-wrap gap-1.5">
-                  {safeBp.hashtags.map((tag) => (
+                  {activeBp.hashtags.map((tag) => (
                     <span
                       key={tag}
                       className="rounded-md bg-[#EDF4EC] px-2 py-0.5 text-[11px] font-medium text-[#1D7A4F]"
@@ -1449,25 +2441,103 @@ export function VideoStudioView({
         </div>
       </div>
 
-      {/* BOTTOM DOCK: INTERACTIVE MULTI-TRACK VISUAL TIMELINE */}
+      {/* BOTTOM DOCK: CAPCUT-STYLE MULTI-TRACK VISUAL TIMELINE + ADD MEDIA + SELECTION TOOLS */}
       <div className="border-t border-white/10 bg-[#101D17] text-white">
-        {/* Timeline Header Controls */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-4 py-2 text-[11px]">
-          <div className="flex items-center gap-3">
-            <span className="font-bold text-[#B9F36B]">Multi-Track Timeline</span>
-            <span className="hidden text-white/55 sm:inline">
-              Klik penggaris untuk scrub • Klik blok untuk edit • Geser tepi kiri/kanan blok untuk trim
-            </span>
-          </div>
+        {/* Timeline Action & Add Media Toolbar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-4 py-2.5 text-[11px]">
+          {/* Left: Add Media Buttons */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 font-bold text-emerald-200 transition hover:bg-emerald-500/30">
+              {uploadingMedia === "clip" ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Video className="h-3 w-3" />
+              )}
+              <span>+ Klip Video</span>
+              <input
+                type="file"
+                accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm"
+                className="hidden"
+                onChange={(e) => handleAddVideoClip(e.target.files)}
+              />
+            </label>
 
-          <div className="flex items-center gap-1.5">
+            <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-fuchsia-400/40 bg-fuchsia-500/15 px-2.5 py-1 font-bold text-fuchsia-200 transition hover:bg-fuchsia-500/30">
+              {uploadingMedia === "asset" ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <ImagePlus className="h-3 w-3" />
+              )}
+              <span>+ Aset</span>
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                className="hidden"
+                onChange={(e) => handleAddOverlayAsset(e.target.files)}
+              />
+            </label>
+
+            <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-lime-400/40 bg-lime-500/15 px-2.5 py-1 font-bold text-lime-200 transition hover:bg-lime-500/30">
+              {uploadingMedia === "bgm" ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Music className="h-3 w-3" />
+              )}
+              <span>+ Audio</span>
+              <input
+                type="file"
+                accept="audio/mpeg,audio/mp3,audio/wav,audio/mp4,audio/ogg,.mp3,.wav,.m4a"
+                className="hidden"
+                onChange={(e) => handleUploadCustomBgm(e.target.files)}
+              />
+            </label>
+
             <button
               type="button"
               onClick={addCaptionAtPlayhead}
-              className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-white/90 hover:bg-white/15"
+              className="inline-flex items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/15 px-2.5 py-1 font-bold text-sky-200 transition hover:bg-sky-500/30"
             >
-              <Plus className="h-3 w-3 text-[#B9F36B]" /> Subtitle
+              <Type className="h-3 w-3" /> + Subtitle
             </button>
+          </div>
+
+          {/* Right: Selection, Split, Duplicate, Delete, & Zoom */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {selectedKeys.size > 0 && (
+              <span className="rounded-md bg-[#B9F36B]/20 px-2 py-1 font-bold text-[#B9F36B]">
+                {selectedKeys.size} terpilih
+              </span>
+            )}
+
+            <button
+              type="button"
+              onClick={handleSplitAtPlayhead}
+              title="Potong klip di posisi playhead (Shortcut: S)"
+              className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 font-semibold text-white hover:bg-white/15"
+            >
+              <Scissors className="h-3 w-3 text-[#B9F36B]" /> Split (S)
+            </button>
+
+            <button
+              type="button"
+              disabled={selectedKeys.size === 0}
+              onClick={handleDuplicateSelected}
+              title="Duplikat item terpilih"
+              className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2 py-1 font-semibold text-white hover:bg-white/15 disabled:opacity-40"
+            >
+              <CopyPlus className="h-3 w-3" />
+            </button>
+
+            <button
+              type="button"
+              disabled={selectedKeys.size === 0}
+              onClick={handleDeleteSelected}
+              title="Hapus item terpilih (Shortcut: Delete)"
+              className="inline-flex items-center gap-1 rounded-lg border border-red-400/30 bg-red-500/15 px-2 py-1 font-semibold text-red-200 hover:bg-red-500/30 disabled:opacity-40"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+
             <div className="flex items-center rounded-lg border border-white/15 bg-black/30 p-0.5">
               {([1, 1.5, 2] as const).map((z) => (
                 <button
@@ -1487,13 +2557,13 @@ export function VideoStudioView({
           </div>
         </div>
 
-        {/* Scrollable Tracks Area */}
+        {/* Scrollable Multi-Track Canvas with Marquee Box Selection */}
         <div className="overflow-x-auto">
           <div
-            className="flex min-w-[680px]"
+            className="flex min-w-[700px]"
             style={{ width: `${timelineZoom * 100}%` }}
           >
-            {/* Track Labels Column */}
+            {/* Track Labels */}
             <div className="w-28 shrink-0 border-r border-white/10 bg-[#0D1813] text-[10px] font-bold uppercase tracking-wider text-white/60">
               <div className="flex h-7 items-center border-b border-white/10 px-3 text-[#B9F36B]">
                 Waktu
@@ -1501,7 +2571,10 @@ export function VideoStudioView({
               <div className="flex h-9 items-center gap-1.5 border-b border-white/10 px-3">
                 <Sparkles className="h-3 w-3 text-amber-400" /> Hook/CTA
               </div>
-              <div className="flex h-12 items-center gap-1.5 border-b border-white/10 px-3">
+              <div className="flex h-9 items-center gap-1.5 border-b border-white/10 px-3">
+                <ImagePlus className="h-3 w-3 text-fuchsia-400" /> Aset
+              </div>
+              <div className="flex h-16 items-center gap-1.5 border-b border-white/10 px-3">
                 <Film className="h-3 w-3 text-emerald-400" /> Klip Video
               </div>
               <div className="flex h-10 items-center gap-1.5 border-b border-white/10 px-3">
@@ -1515,10 +2588,15 @@ export function VideoStudioView({
               </div>
             </div>
 
-            {/* Interactive Tracks + Playhead Overlay */}
-            <div ref={trackAreaRef} className="relative flex-1 select-none">
-              {/* Time Ruler */}
+            {/* Interactive Tracks Area */}
+            <div
+              ref={trackAreaRef}
+              onPointerDown={handleTrackAreaPointerDown}
+              className="relative flex-1 select-none"
+            >
+              {/* Ruler */}
               <div
+                data-ruler="true"
                 onPointerDown={handleRulerPointerDown}
                 className="relative h-7 cursor-ew-resize border-b border-white/10 bg-[#0D1813]"
               >
@@ -1540,146 +2618,177 @@ export function VideoStudioView({
               <div className="relative h-9 border-b border-white/10 bg-[#12221B]">
                 <button
                   type="button"
+                  data-timeline-item="true"
                   onClick={() => {
                     setActiveTab("subtitles");
                     seekToSec(0);
                   }}
                   style={{
                     left: "0%",
-                    width: `${Math.min(100, (safeBp.hookOverlay.durationSec / totalSec) * 100)}%`,
+                    width: `${Math.min(100, (activeBp.hookOverlay.durationSec / totalSec) * 100)}%`,
                   }}
-                  className="absolute top-1.5 bottom-1.5 flex items-center overflow-hidden rounded-md border border-amber-400/50 bg-amber-500/20 px-2 text-left text-[10px] font-bold text-amber-200 transition hover:bg-amber-500/35"
+                  className="absolute top-1.5 bottom-1.5 flex items-center overflow-hidden rounded-md border border-amber-400/50 bg-amber-500/20 px-2 text-left text-[10px] font-bold text-amber-200 hover:bg-amber-500/35"
                 >
-                  <span className="truncate">
-                    HOOK: {safeBp.hookOverlay.headline}
-                  </span>
+                  <span className="truncate">HOOK: {activeBp.hookOverlay.headline}</span>
                 </button>
                 <button
                   type="button"
+                  data-timeline-item="true"
                   onClick={() => {
                     setActiveTab("subtitles");
-                    seekToSec(Math.max(0, totalSec - safeBp.ctaOverlay.durationSec));
+                    seekToSec(ctaStartSec);
                   }}
                   style={{
-                    left: `${Math.max(0, ((totalSec - safeBp.ctaOverlay.durationSec) / totalSec) * 100)}%`,
-                    width: `${Math.min(100, (safeBp.ctaOverlay.durationSec / totalSec) * 100)}%`,
+                    left: `${(ctaStartSec / totalSec) * 100}%`,
+                    width: `${Math.min(100, (activeBp.ctaOverlay.durationSec / totalSec) * 100)}%`,
                   }}
-                  className="absolute top-1.5 bottom-1.5 flex items-center overflow-hidden rounded-md border border-amber-300/40 bg-amber-400/15 px-2 text-left text-[10px] font-semibold text-amber-100 transition hover:bg-amber-400/30"
+                  className="absolute top-1.5 bottom-1.5 flex items-center overflow-hidden rounded-md border border-amber-300/40 bg-amber-400/15 px-2 text-left text-[10px] font-semibold text-amber-100 hover:bg-amber-400/30"
                 >
-                  <span className="truncate">
-                    CTA: {safeBp.ctaOverlay.buttonLabel}
-                  </span>
+                  <span className="truncate">CTA: {activeBp.ctaOverlay.buttonLabel}</span>
                 </button>
               </div>
 
-              {/* TRACK 2: VIDEO CLIPS & TRANSITIONS */}
-              <div className="relative h-12 border-b border-white/10 bg-[#0F1D17]">
-                {clipTimelineBlocks.map((blk) => {
-                  const clip = safeBp.clips[blk.index];
-                  const leftPct = (blk.startSec / totalSec) * 100;
-                  const widthPct = Math.max(
-                    3,
-                    ((blk.endSec - blk.startSec) / totalSec) * 100
-                  );
-                  const isSel = blk.index === clampedSelectedClipIdx;
+              {/* TRACK 2: OVERLAY ASSETS / STICKERS */}
+              <div className="relative h-9 border-b border-white/10 bg-[#0F1D17]">
+                {overlayAssets.length === 0 && (
+                  <div className="pointer-events-none flex h-full items-center px-3 text-[10px] text-white/30">
+                    Klik + Aset di atas untuk menambahkan gambar/stiker overlay • Seret area kosong untuk seleksi kotak
+                  </div>
+                )}
+                {overlayAssets.map((ov) => {
+                  const leftPct = Math.max(0, (ov.startSec / totalSec) * 100);
+                  const widthPct = Math.max(2.5, ((ov.endSec - ov.startSec) / totalSec) * 100);
+                  const key = `ov:${ov.id}`;
+                  const isSel = selectedKeys.has(key);
                   return (
                     <div
-                      key={clip.id}
-                      onClick={() => {
-                        setSelectedClipIdx(blk.index);
-                        setActiveTab("clips");
-                        seekToSec(blk.startSec);
+                      key={ov.id}
+                      data-timeline-item="true"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        selectTimelineKey(key, e.shiftKey);
+                        setSelectedAssetId(ov.id);
+                        setActiveTab("assets");
+                        seekToSec(ov.startSec);
                       }}
+                      onPointerDown={(e) => startTimedBlockDrag(e, "ov", ov.id, "move")}
                       style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                      className={`group absolute top-1.5 bottom-1.5 flex cursor-pointer items-center justify-between overflow-hidden rounded-lg border px-2.5 text-[10px] transition ${
+                      className={`group absolute top-1 bottom-1 flex cursor-grab active:cursor-grabbing items-center overflow-hidden rounded-md border px-2 text-[10px] ${
                         isSel
-                          ? "z-10 border-[#B9F36B] bg-[#1D7A4F]/60 text-white shadow-[0_0_0_1px_#B9F36B]"
-                          : "border-emerald-400/35 bg-emerald-800/40 text-emerald-100 hover:bg-emerald-700/50"
+                          ? "z-20 border-[#B9F36B] bg-fuchsia-600/50 text-white"
+                          : "border-fuchsia-400/45 bg-fuchsia-700/30 text-fuchsia-100 hover:bg-fuchsia-600/40"
                       }`}
                     >
-                      {/* Left trim handle */}
                       <div
-                        onPointerDown={(e) =>
-                          startClipTrimDrag(e, blk.index, "left")
-                        }
-                        title="Geser untuk trim awal klip"
-                        className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize bg-white/15 opacity-0 transition group-hover:opacity-100 hover:bg-[#B9F36B]"
+                        onPointerDown={(e) => startTimedBlockDrag(e, "ov", ov.id, "left")}
+                        className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize bg-fuchsia-200/40 opacity-75 hover:bg-[#B9F36B]"
                       />
-                      <div className="min-w-0 truncate">
-                        <span className="font-extrabold text-[#B9F36B]">
-                          #{blk.index + 1}
-                        </span>{" "}
-                        <span className="capitalize">
-                          {clip.clipRole.replace("_", " ")}
-                        </span>
-                        <span className="ml-1 text-white/60">
-                          ({blk.durationSec.toFixed(1)}s)
-                        </span>
-                      </div>
-                      {clip.muted && (
-                        <VolumeX className="ml-1 h-3 w-3 shrink-0 text-white/50" />
-                      )}
-                      {/* Right trim handle */}
+                      <span className="truncate pl-1 font-semibold">{ov.label}</span>
                       <div
-                        onPointerDown={(e) =>
-                          startClipTrimDrag(e, blk.index, "right")
-                        }
-                        title="Geser untuk trim akhir klip"
-                        className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize bg-white/15 opacity-0 transition group-hover:opacity-100 hover:bg-[#B9F36B]"
+                        onPointerDown={(e) => startTimedBlockDrag(e, "ov", ov.id, "right")}
+                        className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize bg-fuchsia-200/40 opacity-75 hover:bg-[#B9F36B]"
                       />
                     </div>
                   );
                 })}
               </div>
 
-              {/* TRACK 3: SUBTITLES */}
-              <div className="relative h-10 border-b border-white/10 bg-[#12221B]">
-                {safeBp.captions.map((cap, idx) => {
+              {/* TRACK 3: CAPCUT-STYLE VIDEO CLIPS WITH FILMSTRIP PREVIEWS */}
+              <div className="relative h-16 border-b border-white/10 bg-[#12221B]">
+                {clipTimelineBlocks.map((blk) => {
+                  const clip = activeBp.clips[blk.index];
+                  const leftPct = (blk.startSec / totalSec) * 100;
+                  const widthPct = Math.max(
+                    3.5,
+                    ((blk.endSec - blk.startSec) / totalSec) * 100
+                  );
+                  const key = `clip:${clip.id}`;
+                  const isSel = selectedKeys.has(key);
+                  return (
+                    <VideoClipBlock
+                      key={clip.id}
+                      clip={clip}
+                      index={blk.index}
+                      leftPct={leftPct}
+                      widthPct={widthPct}
+                      durationSec={blk.durationSec}
+                      isSelected={isSel}
+                      isDraggingReorder={dragReorderClipIdx === blk.index}
+                      onSelect={(e) => {
+                        e.stopPropagation();
+                        selectTimelineKey(key, e.shiftKey);
+                        setSelectedClipIdx(blk.index);
+                        setActiveTab("clips");
+                        seekToSec(blk.startSec);
+                      }}
+                      onTrimStartDown={(e) =>
+                        startClipTrimDrag(e, blk.index, "left")
+                      }
+                      onTrimEndDown={(e) =>
+                        startClipTrimDrag(e, blk.index, "right")
+                      }
+                      onBodyPointerDown={(e) =>
+                        startClipReorderDrag(e, blk.index)
+                      }
+                    />
+                  );
+                })}
+              </div>
+
+              {/* TRACK 4: SUBTITLES (DRAG BODY TO MOVE, DRAG EDGES TO TRIM) */}
+              <div className="relative h-10 border-b border-white/10 bg-[#0F1D17]">
+                {activeBp.captions.map((cap) => {
                   const leftPct = Math.max(0, (cap.startSec / totalSec) * 100);
                   const widthPct = Math.max(
-                    2,
+                    2.5,
                     ((cap.endSec - cap.startSec) / totalSec) * 100
                   );
-                  const isSel = selectedCaptionId === cap.id;
+                  const key = `cap:${cap.id}`;
+                  const isSel = selectedKeys.has(key);
                   return (
                     <div
                       key={cap.id}
-                      onClick={() => {
+                      data-timeline-item="true"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        selectTimelineKey(key, e.shiftKey);
                         setSelectedCaptionId(cap.id);
                         setActiveTab("subtitles");
                         seekToSec(cap.startSec);
                       }}
+                      onPointerDown={(e) => startTimedBlockDrag(e, "cap", cap.id, "move")}
                       style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                      className={`group absolute top-1.5 bottom-1.5 flex cursor-pointer items-center overflow-hidden rounded-md border px-2 text-[10px] transition ${
+                      className={`group absolute top-1.5 bottom-1.5 flex cursor-grab active:cursor-grabbing items-center overflow-hidden rounded-md border px-2 text-[10px] transition ${
                         isSel
-                          ? "z-10 border-sky-300 bg-sky-500/45 text-white"
+                          ? "z-20 border-[#B9F36B] bg-sky-500/55 text-white shadow-[0_0_0_1px_#B9F36B]"
                           : "border-sky-400/35 bg-sky-600/25 text-sky-100 hover:bg-sky-500/35"
                       }`}
                     >
                       <div
                         onPointerDown={(e) =>
-                          startCaptionEdgeDrag(e, idx, "left")
+                          startTimedBlockDrag(e, "cap", cap.id, "left")
                         }
-                        title="Geser waktu mulai subtitle"
-                        className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize bg-sky-200/40 opacity-0 group-hover:opacity-100"
+                        title="Geser awal subtitle"
+                        className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize bg-sky-200/40 opacity-75 hover:bg-[#B9F36B]"
                       />
-                      <span className="truncate font-medium">{cap.text}</span>
+                      <span className="truncate pl-1 font-medium">{cap.text}</span>
                       <div
                         onPointerDown={(e) =>
-                          startCaptionEdgeDrag(e, idx, "right")
+                          startTimedBlockDrag(e, "cap", cap.id, "right")
                         }
-                        title="Geser waktu akhir subtitle"
-                        className="absolute right-0 top-0 bottom-0 w-1.5 cursor-ew-resize bg-sky-200/40 opacity-0 group-hover:opacity-100"
+                        title="Geser akhir subtitle"
+                        className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize bg-sky-200/40 opacity-75 hover:bg-[#B9F36B]"
                       />
                     </div>
                   );
                 })}
               </div>
 
-              {/* TRACK 4: VOICEOVER TTS */}
+              {/* TRACK 5: VOICEOVER TTS */}
               <div
+                data-timeline-item="true"
                 onClick={() => setActiveTab("audio")}
-                className="relative flex h-9 cursor-pointer items-center border-b border-white/10 bg-[#0F1D17] px-2"
+                className="relative flex h-9 cursor-pointer items-center border-b border-white/10 bg-[#12221B] px-2"
               >
                 {voiceover.enabled ? (
                   <div className="flex h-6 w-full items-center justify-between overflow-hidden rounded-md border border-violet-400/40 bg-violet-600/25 px-2.5 text-[10px] text-violet-100 hover:bg-violet-600/35">
@@ -1697,10 +2806,11 @@ export function VideoStudioView({
                 )}
               </div>
 
-              {/* TRACK 5: BGM & SFX MARKERS */}
+              {/* TRACK 6: BGM & SFX MARKERS */}
               <div
+                data-timeline-item="true"
                 onClick={() => setActiveTab("audio")}
-                className="relative flex h-9 cursor-pointer items-center bg-[#12221B] px-2"
+                className="relative flex h-9 cursor-pointer items-center bg-[#0F1D17] px-2"
               >
                 {audioMix.bgmPreset !== "none" ? (
                   <div className="flex h-6 w-full items-center justify-between overflow-hidden rounded-md border border-lime-400/35 bg-lime-500/15 px-2.5 text-[10px] text-lime-100 hover:bg-lime-500/25">
@@ -1719,11 +2829,10 @@ export function VideoStudioView({
                   </div>
                 ) : (
                   <span className="text-[10px] text-white/40">
-                    Tanpa BGM — klik untuk pilih musik latar atau upload MP3
+                    Tanpa BGM — klik + Audio untuk unggah musik
                   </span>
                 )}
 
-                {/* SFX cue markers aligned with clip transitions */}
                 {audioMix.sfxEnabled &&
                   clipTimelineBlocks.slice(0, -1).map((blk) => {
                     const leftPct = (blk.endSec / totalSec) * 100;
@@ -1738,7 +2847,20 @@ export function VideoStudioView({
                   })}
               </div>
 
-              {/* LIVE PLAYHEAD LINE ACROSS ALL 5 TRACKS */}
+              {/* MARQUEE SELECTION RECTANGLE */}
+              {marqueeBox && (
+                <div
+                  style={{
+                    left: Math.min(marqueeBox.x1, marqueeBox.x2),
+                    top: Math.min(marqueeBox.y1, marqueeBox.y2),
+                    width: Math.abs(marqueeBox.x2 - marqueeBox.x1),
+                    height: Math.abs(marqueeBox.y2 - marqueeBox.y1),
+                  }}
+                  className="pointer-events-none absolute z-30 rounded border border-[#B9F36B] bg-[#B9F36B]/15"
+                />
+              )}
+
+              {/* LIVE PLAYHEAD LINE ACROSS ALL 6 TRACKS */}
               <div
                 style={{ left: `${playheadPercent}%` }}
                 className="pointer-events-none absolute top-0 bottom-0 z-20 w-0.5 bg-[#B9F36B] shadow-[0_0_8px_rgba(185,243,107,0.9)]"

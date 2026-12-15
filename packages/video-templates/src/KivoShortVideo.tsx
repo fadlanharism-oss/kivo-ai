@@ -18,10 +18,12 @@ import { wipe } from "@remotion/transitions/wipe";
 import { flip } from "@remotion/transitions/flip";
 import {
   DEFAULT_VIDEO_AUDIO_MIX,
+  DEFAULT_VIDEO_LAYOUT_POSITIONS,
   VIDEO_BGM_CATALOG,
   type VideoBlueprint,
   type VideoCaptionItem,
   type VideoClipSegment,
+  type VideoOverlayPosition,
   type VideoTransitionStyle,
   computeEffectiveTransitionFrames,
   computeVideoTotalFrames,
@@ -190,6 +192,7 @@ const HookOverlay: React.FC<{
   accentColor: string;
   secondaryColor: string;
   headingFont: string;
+  position: VideoOverlayPosition;
 }> = ({
   eyebrow,
   headline,
@@ -199,6 +202,7 @@ const HookOverlay: React.FC<{
   accentColor,
   secondaryColor,
   headingFont,
+  position,
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
@@ -217,22 +221,16 @@ const HookOverlay: React.FC<{
   );
 
   return (
-    <AbsoluteFill
-      style={{
-        justifyContent: "flex-start",
-        alignItems: "center",
-        paddingTop: 280,
-        paddingLeft: 64,
-        paddingRight: 64,
-        pointerEvents: "none",
-      }}
-    >
+    <AbsoluteFill style={{ pointerEvents: "none" }}>
       <div
         style={{
-          width: "100%",
+          position: "absolute",
+          left: `${position.xPct}%`,
+          top: `${position.yPct}%`,
+          width: "86%",
           maxWidth: 920,
           opacity: enter * fadeOut,
-          transform: `translateY(${interpolate(enter, [0, 1], [44, 0])}px) scale(${interpolate(enter, [0, 1], [0.94, 1])})`,
+          transform: `translate(-50%, -50%) translateY(${interpolate(enter, [0, 1], [44, 0])}px) scale(${interpolate(enter, [0, 1], [0.94, 1])})`,
           backgroundColor: `${secondaryColor}E6`,
           borderRadius: 34,
           padding: "36px 40px",
@@ -297,6 +295,7 @@ const SubtitleOverlay: React.FC<{
   secondaryColor: string;
   accentColor: string;
   headingFont: string;
+  position: VideoOverlayPosition;
 }> = ({
   caption,
   styleMode,
@@ -304,6 +303,7 @@ const SubtitleOverlay: React.FC<{
   secondaryColor,
   accentColor,
   headingFont,
+  position,
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
@@ -316,9 +316,10 @@ const SubtitleOverlay: React.FC<{
 
   const baseWrapper: React.CSSProperties = {
     position: "absolute",
-    bottom: 350,
-    left: 72,
-    right: 72,
+    left: `${position.xPct}%`,
+    top: `${position.yPct}%`,
+    transform: "translate(-50%, -50%)",
+    width: "86%",
     display: "flex",
     justifyContent: "center",
     pointerEvents: "none",
@@ -424,6 +425,7 @@ const CtaEndOverlay: React.FC<{
   accentColor: string;
   secondaryColor: string;
   headingFont: string;
+  position: VideoOverlayPosition;
 }> = ({
   headline,
   buttonLabel,
@@ -433,6 +435,7 @@ const CtaEndOverlay: React.FC<{
   accentColor,
   secondaryColor,
   headingFont,
+  position,
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
@@ -444,22 +447,16 @@ const CtaEndOverlay: React.FC<{
   });
 
   return (
-    <AbsoluteFill
-      style={{
-        justifyContent: "flex-end",
-        alignItems: "center",
-        paddingBottom: 340,
-        paddingLeft: 64,
-        paddingRight: 64,
-        pointerEvents: "none",
-      }}
-    >
+    <AbsoluteFill style={{ pointerEvents: "none" }}>
       <div
         style={{
-          width: "100%",
+          position: "absolute",
+          left: `${position.xPct}%`,
+          top: `${position.yPct}%`,
+          width: "84%",
           maxWidth: 880,
           opacity: enter,
-          transform: `translateY(${interpolate(enter, [0, 1], [50, 0])}px)`,
+          transform: `translate(-50%, -50%) translateY(${interpolate(enter, [0, 1], [50, 0])}px)`,
           backgroundColor: `${secondaryColor}F0`,
           border: `3px solid ${primaryColor}`,
           borderRadius: 34,
@@ -829,6 +826,38 @@ export const KivoShortVideo: React.FC<KivoShortVideoProps> = ({
         />
       </div>
 
+      {/* 3B. User-Added Overlay Assets / Stickers */}
+      {(blueprint.overlayAssets || []).map((asset) => {
+        const startFrame = Math.max(0, Math.round(asset.startSec * fps));
+        const endFrame = Math.min(totalFrames, Math.round(asset.endSec * fps));
+        const durFrames = endFrame - startFrame;
+        if (durFrames < 3 || !asset.url) return null;
+        return (
+          <Sequence
+            key={asset.id}
+            from={startFrame}
+            durationInFrames={durFrames}
+          >
+            <AbsoluteFill style={{ pointerEvents: "none" }}>
+              <Img
+                src={asset.url}
+                style={{
+                  position: "absolute",
+                  left: `${asset.xPct}%`,
+                  top: `${asset.yPct}%`,
+                  width: `${asset.widthPct}%`,
+                  transform: "translate(-50%, -50%)",
+                  opacity: asset.opacity ?? 1,
+                  objectFit: "contain",
+                  borderRadius: 18,
+                  filter: "drop-shadow(0 12px 28px rgba(0,0,0,0.35))",
+                }}
+              />
+            </AbsoluteFill>
+          </Sequence>
+        );
+      })}
+
       {/* 4. Opening Hook Overlay */}
       <Sequence from={0} durationInFrames={hookFrames}>
         <HookOverlay
@@ -840,6 +869,10 @@ export const KivoShortVideo: React.FC<KivoShortVideoProps> = ({
           accentColor={pal.accent}
           secondaryColor={pal.secondary}
           headingFont={headingFont}
+          position={
+            blueprint.layoutPositions?.hook ??
+            DEFAULT_VIDEO_LAYOUT_POSITIONS.hook
+          }
         />
       </Sequence>
 
@@ -862,6 +895,10 @@ export const KivoShortVideo: React.FC<KivoShortVideoProps> = ({
               secondaryColor={pal.secondary}
               accentColor={pal.accent}
               headingFont={headingFont}
+              position={
+                blueprint.layoutPositions?.subtitle ??
+                DEFAULT_VIDEO_LAYOUT_POSITIONS.subtitle
+              }
             />
           </Sequence>
         );
@@ -878,6 +915,9 @@ export const KivoShortVideo: React.FC<KivoShortVideoProps> = ({
           accentColor={pal.accent}
           secondaryColor={pal.secondary}
           headingFont={headingFont}
+          position={
+            blueprint.layoutPositions?.cta ?? DEFAULT_VIDEO_LAYOUT_POSITIONS.cta
+          }
         />
       </Sequence>
     </AbsoluteFill>

@@ -107,6 +107,7 @@ export const JobPayloadSchema = z.discriminatedUnion("jobType", [
     renderJobId: z.string().uuid(),
     userId: z.string().uuid(),
     projectId: z.string().uuid(),
+    editPrompt: z.string().min(1).max(2000).optional(),
   }),
 ]);
 

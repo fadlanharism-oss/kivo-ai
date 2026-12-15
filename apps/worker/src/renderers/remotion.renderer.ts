@@ -90,9 +90,11 @@ async function startLocalMediaServer(
           ? "audio/mpeg"
           : ext === ".png"
             ? "image/png"
-            : ext === ".jpg" || ext === ".jpeg"
-              ? "image/jpeg"
-              : "application/octet-stream";
+            : ext === ".webp"
+              ? "image/webp"
+              : ext === ".jpg" || ext === ".jpeg"
+                ? "image/jpeg"
+                : "application/octet-stream";
 
     const range = req.headers.range;
     if (range) {
@@ -141,6 +143,7 @@ export async function renderVideoWithRemotion(params: {
   blueprint: VideoBlueprint;
   outputPath: string;
   localProxyFiles?: Map<string, string>;
+  localOverlayAssets?: Map<string, string>;
   localLogoPath?: string | null;
   localVoiceoverPath?: string | null;
   localCustomBgmPath?: string | null;
@@ -200,6 +203,18 @@ export async function renderVideoWithRemotion(params: {
       fileMap.set(localCustomBgmKey, params.localCustomBgmPath);
     }
 
+    const overlayUrlById = new Map<string, string>();
+    let ovIdx = 1;
+    if (params.localOverlayAssets) {
+      for (const [assetId, localPath] of params.localOverlayAssets.entries()) {
+        if (!fs.existsSync(localPath)) continue;
+        const ext = path.extname(localPath).toLowerCase() || ".png";
+        const key = `overlay-${ovIdx++}${ext}`;
+        fileMap.set(key, localPath);
+        overlayUrlById.set(assetId, key);
+      }
+    }
+
     mediaServer = await startLocalMediaServer(fileMap);
 
     const resolvedLogoUrl = localLogoKey
@@ -250,6 +265,12 @@ export async function renderVideoWithRemotion(params: {
         bgmCustomUrl: resolvedCustomBgmUrl,
         audioAssetBaseUrl: `${mediaServer.baseUrl}/assets`,
       },
+      overlayAssets: (cleanBlueprint.overlayAssets || []).map((ov) => {
+        const localKey = overlayUrlById.get(ov.id);
+        return localKey
+          ? { ...ov, url: `${mediaServer!.baseUrl}/${localKey}` }
+          : ov;
+      }),
       clips: cleanBlueprint.clips.map((clip) => {
         const localKey = urlByAssetId.get(clip.sourceAssetId);
         return localKey
@@ -276,9 +297,13 @@ export async function renderVideoWithRemotion(params: {
       )
     );
 
+    const renderScale =
+      cleanBlueprint.exportResolution === "720p" ? 720 / 1080 : 1;
+
     await renderMedia({
       composition,
       serveUrl,
+      scale: renderScale,
       codec: "h264",
       audioCodec: "aac",
       pixelFormat: "yuv420p",
