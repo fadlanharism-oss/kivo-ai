@@ -265,6 +265,7 @@ export async function renderVideoWithRemotion(params: {
       serveUrl,
       id: "KivoShortVideo",
       inputProps,
+      timeoutInMilliseconds: 120_000,
     });
 
     const renderConcurrency = Math.max(
@@ -281,7 +282,10 @@ export async function renderVideoWithRemotion(params: {
       codec: "h264",
       audioCodec: "aac",
       pixelFormat: "yuv420p",
-      crf: 20,
+      x264Preset: "veryfast",
+      crf: 23,
+      jpegQuality: 85,
+      timeoutInMilliseconds: 120_000,
       outputLocation: params.outputPath,
       inputProps,
       overwrite: true,

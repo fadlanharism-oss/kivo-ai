@@ -3,9 +3,9 @@ import {
   AbsoluteFill,
   Audio,
   Img,
+  OffthreadVideo,
   Sequence,
   Series,
-  Video,
   interpolate,
   spring,
   useCurrentFrame,
@@ -122,7 +122,7 @@ const ClipLayer: React.FC<{
 
   return (
     <AbsoluteFill style={{ backgroundColor: "#0B1612", overflow: "hidden" }}>
-      <Video
+      <OffthreadVideo
         src={clip.proxyUrl}
         startFrom={startFrom}
         endAt={endAt}
@@ -134,7 +134,6 @@ const ClipLayer: React.FC<{
               ? Math.min(clip.volume, bgOriginalVolume)
               : clip.volume
         }
-        crossOrigin="anonymous"
         style={{
           width: "100%",
           height: "100%",

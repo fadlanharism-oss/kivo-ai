@@ -57,8 +57,8 @@ RUN npm run build --workspace=@studio/shared && npm run build --workspace=@studi
 ENV REMOTION_BUNDLE_DIR=/app/remotion-bundle
 RUN node apps/worker/dist/scripts/prebundle-remotion.js
 
-# Pre-download Chrome Headless Shell milik Remotion via @remotion/renderer API saat build image agar start worker instan
-RUN node -e "import('@remotion/renderer').then((m) => m.ensureBrowser())"
+# Pre-download Chrome Headless Shell dari working directory apps/worker agar cache langsung terbaca saat start (0 download ulang!)
+RUN cd /app/apps/worker && node -e "import('@remotion/renderer').then((m) => m.ensureBrowser())"
 
 ENV NODE_ENV=production
 ENV TEMP_DIR=/app/temp
