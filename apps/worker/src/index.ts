@@ -91,7 +91,8 @@ const worker = new Worker(
           (process.env.NODE_ENV === "production" ? 1 : 2)
       )
     ),
-    lockDuration: 300_000,
+    lockDuration: 600_000,
+    stalledInterval: 60_000,
   }
 );
 

@@ -291,31 +291,54 @@ export async function createCanvaDesignAndPoll(
     );
   }
 
-  for (let attempt = 1; attempt <= 24; attempt++) {
-    const waitSeconds = Math.min(
-      10,
-      Math.max(
-        3,
-        Number(
-          ((started.polling_policy as Record<string, unknown> | undefined)
-            ?.wait_seconds as number) || 5
-        )
+  const maxWaitMs = Math.max(
+    180_000,
+    Number(process.env.CANVA_POLL_TIMEOUT_MS || 420_000) // default 7 menit agar desain multi-slide Canva AI tidak kepotong timeout!
+  );
+  const pollStartMs = Date.now();
+  let nextWaitSeconds = Math.min(
+    12,
+    Math.max(
+      4,
+      Number(
+        ((started.polling_policy as Record<string, unknown> | undefined)
+          ?.wait_seconds as number) || 5
       )
-    );
+    )
+  );
+
+  let attempt = 0;
+  let lastStatus = "in_progress";
+  while (Date.now() - pollStartMs < maxWaitMs) {
+    attempt += 1;
+    const elapsedSec = Math.round((Date.now() - pollStartMs) / 1000);
+    const mins = Math.floor(elapsedSec / 60);
+    const secs = elapsedSec % 60;
+    const elapsedLabel = mins > 0 ? `${mins} mnt ${secs} dtk` : `${secs} dtk`;
 
     if (params.onProgress) {
       await params.onProgress(
-        `Canva AI sedang menyusun desain kreatif baru... (cek #${attempt})`
+        `Canva AI sedang menyusun desain kreatif baru... (${elapsedLabel} • cek #${attempt})`
       );
     }
 
-    await new Promise((r) => setTimeout(r, waitSeconds * 1000));
+    await new Promise((r) => setTimeout(r, nextWaitSeconds * 1000));
 
     const poll = await callCanvaMcpTool(client, "get-create-design-async-job", {
       job_id: jobId,
       continuation_token: continuationToken,
       user_intent: "Check status of Canva AI design generation job",
     });
+
+    const pollPolicyWait = Number(
+      ((poll.polling_policy as Record<string, unknown> | undefined)
+        ?.wait_seconds as number) || 0
+    );
+    if (pollPolicyWait > 0) {
+      nextWaitSeconds = Math.min(12, Math.max(4, pollPolicyWait));
+    } else if (elapsedSec > 60) {
+      nextWaitSeconds = 8;
+    }
 
     const nextToken = findStringByKeys(poll, [
       "continuation_token",
@@ -326,6 +349,13 @@ export async function createCanvaDesignAndPoll(
     const status = String(
       findStringByKeys(poll, ["status", "state"]) || ""
     ).toLowerCase();
+    if (status) lastStatus = status;
+
+    if (attempt === 1 || attempt % 5 === 0) {
+      console.log(
+        `[canva-mcp] create-design poll #${attempt} (${elapsedLabel}): status="${lastStatus}"`
+      );
+    }
 
     if (status === "failed" || status === "error") {
       throw new Error(
@@ -334,7 +364,13 @@ export async function createCanvaDesignAndPoll(
     }
 
     const editUrl = findStringByKeys(poll, ["edit_url", "editUrl"]);
-    if (editUrl || status === "completed" || status === "success") {
+    if (
+      editUrl ||
+      status === "completed" ||
+      status === "success" ||
+      status === "succeeded" ||
+      status === "done"
+    ) {
       const designObj = (poll.design || poll.result || poll) as Record<
         string,
         unknown
@@ -365,7 +401,9 @@ export async function createCanvaDesignAndPoll(
     }
   }
 
-  throw new Error("Timeout menunggu Canva AI menyelesaikan pembuatan desain.");
+  throw new Error(
+    `Timeout setelah ${Math.round(maxWaitMs / 60_000)} menit menunggu Canva AI menyelesaikan pembuatan desain (status terakhir: ${lastStatus}).`
+  );
 }
 
 export async function resolveCanvaReferenceId(
