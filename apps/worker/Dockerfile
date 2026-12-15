@@ -53,8 +53,8 @@ COPY apps/worker apps/worker
 # Build shared package & worker TypeScript
 RUN npm run build --workspace=@studio/shared && npm run build --workspace=@studio/worker
 
-# Pre-download Chrome Headless Shell milik Remotion saat build image agar start worker instan
-RUN npx --workspace=@studio/worker remotion browser ensure
+# Pre-download Chrome Headless Shell milik Remotion via @remotion/renderer API saat build image agar start worker instan
+RUN node -e "import('@remotion/renderer').then((m) => m.ensureBrowser())"
 
 ENV NODE_ENV=production
 ENV TEMP_DIR=/app/temp
