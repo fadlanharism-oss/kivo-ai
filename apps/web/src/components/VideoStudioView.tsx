@@ -1196,104 +1196,178 @@ export function VideoStudioView({
               style={{ width: "100%", aspectRatio: "9 / 16" }}
             />
 
-            {/* Transparent Direct Manipulation Layer over Video Canvas */}
-            {canvasDragMode && (
-              <div className="pointer-events-none absolute inset-0 z-20">
-                {/* Center Snap Guide when dragging near 50% */}
-                {activeCanvasDrag?.snappedCenter && (
-                  <div className="absolute top-0 bottom-0 left-1/2 w-px -translate-x-1/2 border-l border-dashed border-[#B9F36B]" />
-                )}
+            {/* Transparent Direct Manipulation Layer over Video Canvas (CapCut-style tight bounding boxes, zero blocking labels) */}
+            {canvasDragMode && (() => {
+              // Hitung ukuran kotak proporsional agar pas persis membungkus elemen di kanvas 1080x1920
+              const hookHeadlineLines = Math.max(
+                1,
+                Math.ceil((activeBp.hookOverlay.headline || "").length / 18)
+              );
+              const hookPxH =
+                72 +
+                (activeBp.hookOverlay.eyebrow ? 58 : 0) +
+                hookHeadlineLines * 72 +
+                (activeBp.hookOverlay.subheadline ? 60 : 0);
+              const hookHeightPct = Math.min(30, Math.max(10, (hookPxH / 1920) * 100));
 
-                {/* Draggable Hook Handle */}
-                {hookVisibleNow && (
-                  <div
-                    onPointerDown={(e) =>
-                      startCanvasElementDrag(e, { kind: "hook", label: "Hook" })
-                    }
-                    style={{ left: `${hookPos.xPct}%`, top: `${hookPos.yPct}%` }}
-                    title="Seret untuk menggeser posisi Hook"
-                    className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 cursor-move rounded-lg border-2 border-dashed border-amber-400/90 bg-amber-500/10 px-3 py-2 transition hover:bg-amber-500/20"
-                  >
-                    <span className="inline-flex items-center gap-1 rounded bg-amber-500 px-1.5 py-0.5 text-[9px] font-extrabold text-black shadow">
-                      <Move className="h-2.5 w-2.5" /> Geser Hook
-                    </span>
-                  </div>
-                )}
+              const subText = activeCaptionNow?.text || "";
+              const charsPerLine =
+                activeBp.subtitleStyle === "kinetic_pop"
+                  ? 17
+                  : activeBp.subtitleStyle === "minimal_editorial"
+                    ? 24
+                    : 21;
+              const subLines = Math.max(1, Math.ceil(subText.length / charsPerLine));
+              const subWidthPct = Math.min(
+                86,
+                Math.max(
+                  28,
+                  subLines > 1
+                    ? 86
+                    : (subText.length / charsPerLine) * 84 + 10
+                )
+              );
+              const subLinePx =
+                activeBp.subtitleStyle === "kinetic_pop" ? 68 : 56;
+              const subPadPx =
+                activeBp.subtitleStyle === "kinetic_pop" ? 18 : 44;
+              const subHeightPct = Math.min(
+                24,
+                Math.max(5.5, ((subLines * subLinePx + subPadPx) / 1920) * 100)
+              );
 
-                {/* Draggable Subtitle Handle */}
-                {(activeCaptionNow || !ctaVisibleNow) && (
-                  <div
-                    onPointerDown={(e) =>
-                      startCanvasElementDrag(e, {
-                        kind: "subtitle",
-                        label: "Subtitle",
-                      })
-                    }
-                    style={{
-                      left: `${subtitlePos.xPct}%`,
-                      top: `${subtitlePos.yPct}%`,
-                    }}
-                    title="Seret untuk menggeser posisi Subtitle"
-                    className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 cursor-move rounded-lg border-2 border-dashed border-sky-400/90 bg-sky-500/10 px-3 py-1.5 transition hover:bg-sky-500/20"
-                  >
-                    <span className="inline-flex items-center gap-1 rounded bg-sky-400 px-1.5 py-0.5 text-[9px] font-extrabold text-black shadow">
-                      <Move className="h-2.5 w-2.5" /> Geser Subtitle
-                    </span>
-                  </div>
-                )}
+              const ctaHeightPct = activeBp.ctaOverlay.headline ? 21 : 16;
 
-                {/* Draggable CTA Handle */}
-                {ctaVisibleNow && (
-                  <div
-                    onPointerDown={(e) =>
-                      startCanvasElementDrag(e, { kind: "cta", label: "CTA" })
-                    }
-                    style={{ left: `${ctaPos.xPct}%`, top: `${ctaPos.yPct}%` }}
-                    title="Seret untuk menggeser posisi CTA"
-                    className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 cursor-move rounded-lg border-2 border-dashed border-[#B9F36B] bg-[#B9F36B]/10 px-3 py-2 transition hover:bg-[#B9F36B]/20"
-                  >
-                    <span className="inline-flex items-center gap-1 rounded bg-[#B9F36B] px-1.5 py-0.5 text-[9px] font-extrabold text-[#133827] shadow">
-                      <Move className="h-2.5 w-2.5" /> Geser CTA
-                    </span>
-                  </div>
-                )}
+              return (
+                <div className="pointer-events-none absolute inset-0 z-20">
+                  {/* Center Snap Guide when dragging near 50% */}
+                  {activeCanvasDrag?.snappedCenter && (
+                    <div className="absolute top-0 bottom-0 left-1/2 w-px -translate-x-1/2 border-l border-dashed border-[#B9F36B]" />
+                  )}
 
-                {/* Draggable Overlay Assets / Stickers */}
-                {visibleAssetsNow.map((asset) => (
-                  <div
-                    key={asset.id}
-                    onPointerDown={(e) => {
-                      setSelectedAssetId(asset.id);
-                      setActiveTab("assets");
-                      startCanvasElementDrag(e, {
-                        kind: "asset",
-                        assetId: asset.id,
-                        label: asset.label || "Aset",
-                      });
-                    }}
-                    style={{
-                      left: `${asset.xPct}%`,
-                      top: `${asset.yPct}%`,
-                      width: `${asset.widthPct}%`,
-                    }}
-                    title={`Seret untuk geser ${asset.label}`}
-                    className="pointer-events-auto absolute aspect-square -translate-x-1/2 -translate-y-1/2 cursor-move rounded-lg border-2 border-dashed border-fuchsia-400 bg-fuchsia-500/10 transition hover:bg-fuchsia-500/20"
-                  >
-                    <span className="absolute -top-4 left-1/2 -translate-x-1/2 whitespace-nowrap rounded bg-fuchsia-500 px-1.5 py-0.5 text-[9px] font-bold text-white shadow">
-                      {asset.label}
-                    </span>
-                  </div>
-                ))}
+                  {/* Draggable Hook Bounding Box */}
+                  {hookVisibleNow && (
+                    <div
+                      onPointerDown={(e) =>
+                        startCanvasElementDrag(e, { kind: "hook", label: "Hook" })
+                      }
+                      style={{
+                        left: `${hookPos.xPct}%`,
+                        top: `${hookPos.yPct}%`,
+                        width: "86%",
+                        height: `${hookHeightPct}%`,
+                      }}
+                      title="Seret untuk menggeser posisi Hook"
+                      className={`group pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 cursor-move rounded-lg border border-dashed bg-transparent transition ${
+                        activeCanvasDrag?.label === "Hook"
+                          ? "border-amber-400"
+                          : "border-white/35 hover:border-amber-400"
+                      }`}
+                    >
+                      <span className="pointer-events-none absolute -top-1 -left-1 h-2 w-2 rounded-sm border border-amber-400 bg-white opacity-0 transition group-hover:opacity-100" />
+                      <span className="pointer-events-none absolute -top-1 -right-1 h-2 w-2 rounded-sm border border-amber-400 bg-white opacity-0 transition group-hover:opacity-100" />
+                      <span className="pointer-events-none absolute -bottom-1 -left-1 h-2 w-2 rounded-sm border border-amber-400 bg-white opacity-0 transition group-hover:opacity-100" />
+                      <span className="pointer-events-none absolute -bottom-1 -right-1 h-2 w-2 rounded-sm border border-amber-400 bg-white opacity-0 transition group-hover:opacity-100" />
+                    </div>
+                  )}
 
-                {/* Live Drag Coordinates Pill */}
-                {activeCanvasDrag && (
-                  <div className="absolute top-2 left-1/2 -translate-x-1/2 rounded-full bg-black/85 px-2.5 py-1 font-mono text-[10px] font-bold text-[#B9F36B] shadow">
-                    {activeCanvasDrag.label}: X {activeCanvasDrag.xPct}% • Y{" "}
-                    {activeCanvasDrag.yPct}%
-                  </div>
-                )}
-              </div>
-            )}
+                  {/* Draggable Subtitle Bounding Box (exact text size, 100% clear inside) */}
+                  {activeCaptionNow && !ctaVisibleNow && (
+                    <div
+                      onPointerDown={(e) =>
+                        startCanvasElementDrag(e, {
+                          kind: "subtitle",
+                          label: "Subtitle",
+                        })
+                      }
+                      style={{
+                        left: `${subtitlePos.xPct}%`,
+                        top: `${subtitlePos.yPct}%`,
+                        width: `${subWidthPct}%`,
+                        height: `${subHeightPct}%`,
+                      }}
+                      title="Seret untuk menggeser posisi Subtitle"
+                      className={`group pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 cursor-move rounded-md border border-dashed bg-transparent transition ${
+                        activeCanvasDrag?.label === "Subtitle"
+                          ? "border-sky-400"
+                          : "border-white/35 hover:border-sky-400"
+                      }`}
+                    >
+                      <span className="pointer-events-none absolute -top-1 -left-1 h-2 w-2 rounded-sm border border-sky-400 bg-white opacity-0 transition group-hover:opacity-100" />
+                      <span className="pointer-events-none absolute -top-1 -right-1 h-2 w-2 rounded-sm border border-sky-400 bg-white opacity-0 transition group-hover:opacity-100" />
+                      <span className="pointer-events-none absolute -bottom-1 -left-1 h-2 w-2 rounded-sm border border-sky-400 bg-white opacity-0 transition group-hover:opacity-100" />
+                      <span className="pointer-events-none absolute -bottom-1 -right-1 h-2 w-2 rounded-sm border border-sky-400 bg-white opacity-0 transition group-hover:opacity-100" />
+                    </div>
+                  )}
+
+                  {/* Draggable CTA Bounding Box */}
+                  {ctaVisibleNow && (
+                    <div
+                      onPointerDown={(e) =>
+                        startCanvasElementDrag(e, { kind: "cta", label: "CTA" })
+                      }
+                      style={{
+                        left: `${ctaPos.xPct}%`,
+                        top: `${ctaPos.yPct}%`,
+                        width: "84%",
+                        height: `${ctaHeightPct}%`,
+                      }}
+                      title="Seret untuk menggeser posisi CTA"
+                      className={`group pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 cursor-move rounded-lg border border-dashed bg-transparent transition ${
+                        activeCanvasDrag?.label === "CTA"
+                          ? "border-[#B9F36B]"
+                          : "border-white/35 hover:border-[#B9F36B]"
+                      }`}
+                    >
+                      <span className="pointer-events-none absolute -top-1 -left-1 h-2 w-2 rounded-sm border border-[#B9F36B] bg-white opacity-0 transition group-hover:opacity-100" />
+                      <span className="pointer-events-none absolute -top-1 -right-1 h-2 w-2 rounded-sm border border-[#B9F36B] bg-white opacity-0 transition group-hover:opacity-100" />
+                      <span className="pointer-events-none absolute -bottom-1 -left-1 h-2 w-2 rounded-sm border border-[#B9F36B] bg-white opacity-0 transition group-hover:opacity-100" />
+                      <span className="pointer-events-none absolute -bottom-1 -right-1 h-2 w-2 rounded-sm border border-[#B9F36B] bg-white opacity-0 transition group-hover:opacity-100" />
+                    </div>
+                  )}
+
+                  {/* Draggable Overlay Assets / Stickers (exact width, zero floating text pill) */}
+                  {visibleAssetsNow.map((asset) => (
+                    <div
+                      key={asset.id}
+                      onPointerDown={(e) => {
+                        setSelectedAssetId(asset.id);
+                        setActiveTab("assets");
+                        startCanvasElementDrag(e, {
+                          kind: "asset",
+                          assetId: asset.id,
+                          label: asset.label || "Aset",
+                        });
+                      }}
+                      style={{
+                        left: `${asset.xPct}%`,
+                        top: `${asset.yPct}%`,
+                        width: `${asset.widthPct}%`,
+                      }}
+                      title={`Seret untuk menggeser ${asset.label}`}
+                      className={`group pointer-events-auto absolute aspect-square -translate-x-1/2 -translate-y-1/2 cursor-move rounded-md border border-dashed bg-transparent transition ${
+                        selectedAssetId === asset.id ||
+                        activeCanvasDrag?.label === asset.label
+                          ? "border-fuchsia-400"
+                          : "border-white/35 hover:border-fuchsia-400"
+                      }`}
+                    >
+                      <span className="pointer-events-none absolute -top-1 -left-1 h-2 w-2 rounded-sm border border-fuchsia-400 bg-white opacity-0 transition group-hover:opacity-100" />
+                      <span className="pointer-events-none absolute -top-1 -right-1 h-2 w-2 rounded-sm border border-fuchsia-400 bg-white opacity-0 transition group-hover:opacity-100" />
+                      <span className="pointer-events-none absolute -bottom-1 -left-1 h-2 w-2 rounded-sm border border-fuchsia-400 bg-white opacity-0 transition group-hover:opacity-100" />
+                      <span className="pointer-events-none absolute -bottom-1 -right-1 h-2 w-2 rounded-sm border border-fuchsia-400 bg-white opacity-0 transition group-hover:opacity-100" />
+                    </div>
+                  ))}
+
+                  {/* Live Drag Coordinates Pill (muncul HANYA saat sedang diseret) */}
+                  {activeCanvasDrag && (
+                    <div className="absolute top-2 left-1/2 -translate-x-1/2 rounded-full bg-black/80 px-2.5 py-0.5 font-mono text-[10px] font-bold text-[#B9F36B] shadow">
+                      X {activeCanvasDrag.xPct}% • Y {activeCanvasDrag.yPct}%
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           {/* Custom Studio Transport Controls */}
