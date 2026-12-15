@@ -13,28 +13,16 @@ import { getSupabaseAdmin, updateRenderJob } from "../lib/supabase.js";
 import { downloadFromR2, prepareImageForVision } from "../lib/r2.js";
 import { callOpenRouterJson } from "../lib/openrouter.js";
 import {
-  copyCanvaDesign,
   createCanvaDesignAndPoll,
   editCanvaDesign,
   getValidCanvaAccessToken,
   listCanvaBrandKits,
-  pickBestCarouselSourceDesign,
   readCanvaDesign,
   resolveCanvaReferenceId,
   summarizeCanvaPagesForAi,
   uploadAssetUrlToCanva,
   withCanvaMcpClient,
 } from "../lib/canva-mcp.js";
-
-const CanvaEditPlanSchema = z.object({
-  designTitle: z.string().min(2).max(120),
-  pageEdits: z.array(
-    z.object({
-      pageIndex: z.number().int().min(1),
-      operations: z.array(z.record(z.unknown())).max(25),
-    })
-  ),
-});
 
 const CanvaVisionQaRepairSchema = z.object({
   overallVerdict: z.enum(["clean", "needs_repair"]),
@@ -422,6 +410,7 @@ async function executeCanvaMcpDesignGeneration(params: {
   }>;
 }): Promise<{
   pushed: boolean;
+  quotaExceeded?: boolean;
   designId?: string;
   editUrl?: string;
   viewUrl?: string | null;
@@ -697,246 +686,41 @@ async function executeCanvaMcpDesignGeneration(params: {
     } catch (createErr) {
       const errMsg =
         createErr instanceof Error ? createErr.message : String(createErr);
-      console.warn(
-        "[canva-mcp] create-design gagal, beralih ke Auto-Fallback (copy-design + edit-design):",
-        errMsg
-      );
+      const lower = errMsg.toLowerCase();
+      console.warn("[canva-mcp] create-design gagal:", errMsg);
 
-      // =======================================================================
-      // AUTO-FALLBACK CERDAS (untuk akun Canva Education / Tim yg blokir create-design)
-      // copy-design -> read-design (open_transaction) -> DeepSeek edit plan -> edit-design -> commit
-      // =======================================================================
-      await updateRenderJob(params.renderJobId, {
-        progress_pct: 78,
-        current_step:
-          "Mode Auto-Fallback Canva aktif: memilih desain acuan & membuat salinan baru...",
-      });
+      const isDailyLimit =
+        lower.includes("quota_exceeded") ||
+        lower.includes("quota") ||
+        lower.includes("rate limit") ||
+        lower.includes("daily limit") ||
+        lower.includes("limit exceeded") ||
+        lower.includes("too many requests") ||
+        lower.includes("429");
 
-      let sourceDesignId: string | null = null;
-      let sourcePageCount = 0;
-
-      if (params.canvaReferenceDesignIds && params.canvaReferenceDesignIds.length > 0) {
-        sourceDesignId = await resolveCanvaReferenceId(
-          client,
-          params.canvaReferenceDesignIds[0]
-        );
+      if (isDailyLimit) {
+        return {
+          pushed: false,
+          quotaExceeded: true,
+          note: "CANVA_DAILY_LIMIT: Akun Canva kamu sudah menyentuh limit harian sehingga tidak bisa melanjutkan pembuatan atau editing desain di Canva saat ini. Tunggu hingga kuota harian Canva di-reset besok, upgrade ke Canva Pro, atau hubungkan akun Canva lain di Dashboard. Naskah & caption tetap tersimpan aman di Kivo.",
+        };
       }
 
-      if (!sourceDesignId) {
-        const picked = await pickBestCarouselSourceDesign(client, {
-          brandName: params.brandName,
-          desiredSlides: params.blueprint.slides.length,
-        });
-        if (picked) {
-          sourceDesignId = picked.designId;
-          sourcePageCount = picked.pageCount;
-        }
+      const isAdminDisabled =
+        lower.includes("disabled") ||
+        lower.includes("permission") ||
+        lower.includes("forbidden");
+
+      if (isAdminDisabled) {
+        return {
+          pushed: false,
+          note: "Akun Canva kamu tidak mengizinkan pembuatan desain AI otomatis (dibatasi admin tim/sekolah). Putuskan lalu hubungkan akun Canva pribadi di Dashboard agar bisa melanjutkan editing di Canva.",
+        };
       }
-
-      if (!sourceDesignId) {
-        throw new Error(
-          `create-design dibatasi admin tim (${errMsg}), dan tidak ada desain lama di akun Canva kamu untuk dijadikan acuan Auto-Fallback. Buat 1 desain acuan 1080×1350 di Canva atau tempel link desain Canva di Brand Kit.`
-        );
-      }
-
-      // 1. Duplikat desain acuan (pertahankan halaman 1 cover, isi tengah, dan halaman terakhir CTA!)
-      const desiredCount = params.blueprint.slides.length;
-      const pageNumbers =
-        sourcePageCount > desiredCount && desiredCount >= 2
-          ? [
-              ...Array.from({ length: desiredCount - 1 }, (_, i) => i + 1),
-              sourcePageCount,
-            ]
-          : undefined;
-
-      const copied = await copyCanvaDesign(client, {
-        designId: sourceDesignId,
-        pageNumbers,
-      });
-
-      await updateRenderJob(params.renderJobId, {
-        progress_pct: 82,
-        current_step:
-          "Membaca struktur elemen & membuka transaksi edit di Canva...",
-      });
-
-      // 2. Baca struktur elemen & buka transaksi edit
-      const readData = await readCanvaDesign(client, {
-        designId: copied.designId,
-        openTransaction: true,
-        fields: [
-          "design_metadata",
-          "page_metadata",
-          "design_content",
-          "thumbnails",
-        ],
-      });
-
-      const parsedRead = summarizeCanvaPagesForAi(readData);
-      const transactionId = parsedRead.transactionId;
-      let finalThumbUrl = parsedRead.thumbnailUrl;
-
-      // Filter hanya elemen teks & slot foto agar kontras warna/background asli desain Canva 100% terjaga & hemat token
-      const editablePagesSummary = parsedRead.pagesSummary
-        .slice(0, 10)
-        .map((pg) => ({
-          pageIndex: pg.pageIndex,
-          elements: pg.elements.filter(
-            (el) => el.kind === "text" || el.kind === "image_slot"
-          ),
-        }))
-        .filter((pg) => pg.elements.length > 0);
-
-      if (transactionId && editablePagesSummary.length > 0) {
-        await updateRenderJob(params.renderJobId, {
-          progress_pct: 86,
-          current_step:
-            "AI Creative Director (Gemini 4 Hydrogen) merancang pengisian teks & foto baru ke dalam desain Canva...",
-        });
-
-        // 3. Minta DeepSeek V4 Pro menyusun operasi edit-design yang presisi & menjaga kontras asli
-        const editPlan = await callOpenRouterJson({
-          model: workerEnv.models.director,
-          systemPrompt: `Anda adalah Senior AI Canva Designer yang mengoperasikan tool resmi Canva MCP "edit-design".
-Tugas Anda: mengisi salinan desain Canva dengan NASKAH BARU & FOTO MENTAH BARU user tanpa merusak warna latar/kontras desain asli.
-
-Aturan ketat format operasi Canva "edit-design":
-1. HANYA boleh memakai 3 tipe operasi berikut (JANGAN pernah memakai recolor_element agar kontras teks dan background tetap terbaca sempurna!):
-   - { "type": "update_title", "title": "..." } (taruh sekali di halaman 1)
-   - { "type": "replace_text", "locator_id": "<EXACT locatorId elemen kind='text'>", "text": "..." }
-   - { "type": "update_fill", "locator_id": "<EXACT locatorId elemen kind='image_slot'>", "asset_type": "image", "asset_id": "<EXACT asset_id foto mentah>", "alt_text": "foto konten" }
-2. WAJIB pakai locator_id yang PERSIS tercantum pada halaman tersebut! Jangan pernah mengarang locator_id!
-3. Pahami koordinat "box" (top, left, width, height) dan panjang "text" lama (ATURAN ANTI-OVERFLOW):
-   - Elemen text dengan teks asli pendek (<= 35 karakter — menandakan ukuran font sangat besar seperti judul cover) WAJIB diisi teks ringkas maksimal ~1.3× panjang teks aslinya (maks ~40 karakter) agar TIDAK PERNAH meluber keluar bingkai atau menabrak logo!
-   - Elemen text paragraf / deskripsi yang teks aslinya panjang → ganti dengan BODY / poin slide yang padat, selaras panjangnya dengan teks asli.
-   - Jangan ubah elemen logo brand, handle @instagram, atau watermark kecil!
-   - Elemen nomor halaman / badge angka ("01", "02", "TIPS") → sesuaikan seperlunya (atau biarkan bila sudah cocok).
-   - Elemen kind="image_slot" (khusus frame foto besar, BUKAN ikon kecil width<120) → ganti dengan asset_id dari daftar FOTO MENTAH BARU (distribusikan merata agar foto bervariasi antar halaman jika ada >1 foto).
-4. Kembalikan HANYA JSON valid:
-{
-  "designTitle": "...",
-  "pageEdits": [
-    { "pageIndex": 1, "operations": [ ... ] }
-  ]
-}`,
-          userContent: `JUDUL PROYEK BARU: ${params.blueprint.conceptTitle}
-BRAND: "${params.brandName}"
-
-FOTO MENTAH BARU YANG SUDAH DIUPLOAD KE CANVA (asset_id):
-${uploadedMediaIds.length > 0 ? uploadedMediaIds.map((id, i) => `- Foto #${i + 1}: "${id}"`).join("\n") : "(Tidak ada foto baru diupload)"}
-
-NASKAH BARU PER SLIDE:
-${slideScriptText}
-
-ELEMEN TEKS & SLOT FOTO DESAIN CANVA (per halaman):
-${JSON.stringify(editablePagesSummary)}`,
-          schema: CanvaEditPlanSchema,
-          temperature: 0.35,
-          context: {
-            userId: params.userId,
-            projectId: params.projectId,
-            renderJobId: params.renderJobId,
-            taskName: "canva_fallback_edit_plan",
-          },
-        });
-
-        await updateRenderJob(params.renderJobId, {
-          progress_pct: 92,
-          current_step:
-            "Menerapkan teks & foto baru langsung ke halaman desain Canva...",
-        });
-
-        // 4. Eksekusi edit-design per halaman (keep_open), tolak recolor_element secara defensif
-        let appliedAny = false;
-        const allowedOpTypes = new Set([
-          "update_title",
-          "replace_text",
-          "update_fill",
-        ]);
-        for (const pageEdit of editPlan.pageEdits) {
-          const safeOps = (pageEdit.operations || []).filter((op) =>
-            allowedOpTypes.has(String(op.type || ""))
-          );
-          if (safeOps.length === 0) continue;
-          try {
-            await editCanvaDesign(client, {
-              transactionId,
-              pageIndex: pageEdit.pageIndex,
-              operations: safeOps,
-              finalize: "keep_open",
-            });
-            appliedAny = true;
-          } catch (pageErr) {
-            console.warn(
-              `[canva-fallback] Batch halaman ${pageEdit.pageIndex} gagal, coba per-operasi:`,
-              pageErr instanceof Error ? pageErr.message : pageErr
-            );
-            // Coba satu per satu agar operasi yang valid tetap masuk
-            for (const op of safeOps) {
-              try {
-                await editCanvaDesign(client, {
-                  transactionId,
-                  pageIndex: pageEdit.pageIndex,
-                  operations: [op],
-                  finalize: "keep_open",
-                });
-                appliedAny = true;
-              } catch {
-                // Lewati 1 operasi yang tidak cocok tipe elemennya
-              }
-            }
-          }
-        }
-
-        // 5. Commit transaksi permanen di Canva
-        try {
-          await editCanvaDesign(client, {
-            transactionId,
-            finalize: appliedAny ? "commit" : "cancel",
-          });
-        } catch (commitErr) {
-          console.warn(
-            "[canva-fallback] Commit warning:",
-            commitErr instanceof Error ? commitErr.message : commitErr
-          );
-        }
-      }
-
-      // 6. Jalankan Gemini 3.7 Flash Visual Inspect & Auto-Repair Loop juga pada hasil Auto-Fallback!
-      try {
-        const qaOutcome = await inspectAndRepairCanvaDesignWithVision({
-          client,
-          designId: copied.designId,
-          renderJobId: params.renderJobId,
-          userId: params.userId,
-          projectId: params.projectId,
-          brandName: params.brandName,
-          logoMediaId,
-          logoPlacement: dt.logoPlacement || "top_left",
-          uploadedRawPhotos,
-          slideScriptText,
-        });
-        if (qaOutcome.finalThumbnailUrl) {
-          finalThumbUrl = qaOutcome.finalThumbnailUrl;
-        }
-      } catch (qaErr) {
-        console.warn(
-          "[canva-fallback] Visual QA loop dilewati:",
-          qaErr instanceof Error ? qaErr.message : qaErr
-        );
-      }
-
-      const fallbackReason = errMsg.toLowerCase().includes("quota_exceeded")
-        ? "kuota harian create-design AI di akun Canva Gratis kamu sedang penuh"
-        : "tool create-design dibatasi oleh admin tim Canva kamu";
 
       return {
-        pushed: true,
-        designId: copied.designId,
-        editUrl: copied.editUrl,
-        viewUrl: null,
-        thumbnailUrl: finalThumbUrl,
-        note: `Desain dibuat melalui Auto-Fallback Canva (Copy + Edit AI + Gemini Vision QA otomatis) karena ${fallbackReason}. Klik "Buka & Edit Langsung di Canva" untuk memoles detail akhir!`,
+        pushed: false,
+        note: `Canva MCP belum berhasil membuat desain (${errMsg}). Naskah & caption tetap tersimpan di Kivo.`,
       };
     }
   });
@@ -1276,7 +1060,9 @@ ${referenceNotes || "-"}`;
     progress_pct: 100,
     current_step: canvaOutcome.pushed
       ? "Desain kreatif baru siap diedit langsung di Canva!"
-      : "Creative Pack & Caption siap! Hubungkan Canva untuk generate desain otomatis.",
+      : canvaOutcome.quotaExceeded
+        ? "Limit harian akun Canva tercapai — tidak bisa melanjutkan editing di Canva."
+        : "Creative Pack & Caption siap! Hubungkan Canva untuk generate desain otomatis.",
     finished_at: new Date().toISOString(),
   });
 }
@@ -1367,9 +1153,28 @@ export async function processPushToCanvaJob(params: {
   });
 
   if (!outcome.pushed) {
-    throw new Error(
-      outcome.note || "Akun Canva belum terhubung. Hubungkan Canva terlebih dahulu."
-    );
+    const errMessage =
+      outcome.note ||
+      "Akun Canva belum terhubung. Hubungkan Canva terlebih dahulu.";
+
+    await supabase
+      .from("projects")
+      .update({
+        status: "ready",
+        error_message: errMessage,
+      })
+      .eq("id", projectId);
+
+    await updateRenderJob(renderJobId, {
+      status: "failed",
+      progress_pct: 100,
+      current_step: outcome.quotaExceeded
+        ? "Limit harian akun Canva tercapai"
+        : "Gagal membuat desain di Canva",
+      error_message: errMessage,
+      finished_at: new Date().toISOString(),
+    });
+    return;
   }
 
   await supabase

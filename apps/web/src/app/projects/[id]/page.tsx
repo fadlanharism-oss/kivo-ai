@@ -304,26 +304,55 @@ export default function ProjectDetailPage({
         </div>
       )}
 
-      {data?.project.error_message && (
-        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-xs leading-relaxed text-amber-800">
-          <span>{data.project.error_message}</span>
-          {data.project.status === "failed" && (
-            <button
-              type="button"
-              onClick={handleRetryFailedProject}
-              disabled={busyAction === "retry"}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#1D7A4F] px-3.5 py-2 text-xs font-bold text-white transition hover:bg-[#16633F] disabled:opacity-60"
-            >
-              {busyAction === "retry" ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="h-3.5 w-3.5" />
-              )}
-              Coba Generate Ulang
-            </button>
-          )}
-        </div>
-      )}
+      {data?.project.error_message && (() => {
+        const rawErr = data.project.error_message;
+        const isCanvaDailyLimit =
+          rawErr.includes("CANVA_DAILY_LIMIT") ||
+          rawErr.toLowerCase().includes("menyentuh limit harian") ||
+          rawErr.toLowerCase().includes("quota_exceeded");
+        const cleanErr = rawErr.replace(/^CANVA_DAILY_LIMIT:\s*/i, "");
+
+        if (isCanvaDailyLimit) {
+          return (
+            <div className="mt-5 flex flex-wrap items-start justify-between gap-4 rounded-2xl border border-red-200 bg-red-50 p-4 text-xs leading-relaxed text-red-900">
+              <div className="space-y-1">
+                <div className="text-sm font-bold text-red-800">
+                  Limit Harian Akun Canva Tercapai
+                </div>
+                <p>{cleanErr}</p>
+              </div>
+              <Link
+                href="/dashboard"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-red-300 bg-white px-3.5 py-2 text-xs font-bold text-red-700 transition hover:bg-red-100"
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                Kelola / Ganti Akun Canva
+              </Link>
+            </div>
+          );
+        }
+
+        return (
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-xs leading-relaxed text-amber-800">
+            <span>{cleanErr}</span>
+            {data.project.status === "failed" && (
+              <button
+                type="button"
+                onClick={handleRetryFailedProject}
+                disabled={busyAction === "retry"}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#1D7A4F] px-3.5 py-2 text-xs font-bold text-white transition hover:bg-[#16633F] disabled:opacity-60"
+              >
+                {busyAction === "retry" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                Coba Generate Ulang
+              </button>
+            )}
+          </div>
+        );
+      })()}
 
       {notice && (
         <div className="mt-4 rounded-xl border border-[#CBE0CA] bg-[#EDF4EC] p-3.5 text-xs font-medium text-[#165A3A]">
