@@ -29,6 +29,7 @@ import {
   type VideoTransitionStyle,
 } from "@studio/shared";
 import { AppShell } from "@/components/AppShell";
+import { uploadMediaFile } from "@/lib/client-upload";
 
 interface BrandKitOption {
   id: string;
@@ -69,105 +70,13 @@ interface UploadedItem {
   previewUrl: string;
 }
 
-function inferClientMime(file: File): string {
-  if (file.type) return file.type;
-  const lower = file.name.toLowerCase();
-  if (lower.endsWith(".mp4") || lower.endsWith(".m4v")) return "video/mp4";
-  if (lower.endsWith(".mov")) return "video/quicktime";
-  if (lower.endsWith(".webm")) return "video/webm";
-  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
-  if (lower.endsWith(".png")) return "image/png";
-  if (lower.endsWith(".webp")) return "image/webp";
-  return "application/octet-stream";
-}
-
 async function uploadToR2Direct(
   file: File,
   role: "raw_input" | "reference"
 ): Promise<UploadedItem> {
-  const mimeType = inferClientMime(file);
-
-  const isLocalHost =
-    typeof window !== "undefined" &&
-    (window.location.hostname === "localhost" ||
-      window.location.hostname === "127.0.0.1" ||
-      window.location.hostname.startsWith("169.254.") ||
-      window.location.hostname.startsWith("192.168."));
-
-  // Di produksi (Netlify/Vercel), serverless function memiliki batas payload ~6 MB.
-  // Untuk file > 4 MB di host produksi, otomatis gunakan Presigned PUT langsung ke Cloudflare R2!
-  const usePresignedPut = !isLocalHost && file.size > 4 * 1024 * 1024;
-
-  if (usePresignedPut) {
-    const preRes = await fetch("/api/uploads/presign", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        fileName: file.name,
-        contentType: mimeType,
-        sizeBytes: file.size,
-        scope: role,
-      }),
-    });
-    const preJson = await preRes.json();
-    if (!preRes.ok) {
-      throw new Error(preJson.error || `Gagal menyiapkan upload ${file.name}`);
-    }
-    const putRes = await fetch(preJson.uploadUrl, {
-      method: "PUT",
-      headers: { "Content-Type": mimeType },
-      body: file,
-    });
-    if (!putRes.ok) {
-      throw new Error(
-        `Gagal direct upload ${file.name} ke Cloudflare R2 (HTTP ${putRes.status}). Pastikan CORS R2 mengizinkan domain situs ini.`
-      );
-    }
-    return {
-      r2Key: String(preJson.r2Key),
-      publicUrl: String(preJson.publicUrl),
-      fileName: file.name,
-      mimeType,
-      sizeBytes: file.size,
-      role,
-      previewUrl: URL.createObjectURL(file),
-    };
-  }
-
-  // Kirim raw binary body langsung (bukan FormData) agar upload video >10MB hingga 250MB
-  // 100% stabil di lokal dan bebas error "Failed to parse body as FormData".
-  const res = await fetch("/api/uploads/direct", {
-    method: "POST",
-    headers: {
-      "Content-Type": mimeType,
-      "X-File-Name": encodeURIComponent(file.name),
-      "X-File-Scope": role,
-    },
-    body: file,
-  });
-
-  const text = await res.text();
-  let data: Record<string, unknown> = {};
-  try {
-    data = JSON.parse(text);
-  } catch {
-    throw new Error(
-      `Upload gagal (HTTP ${res.status}): ${text.slice(0, 140) || "Respons server tidak valid"}`
-    );
-  }
-  if (!res.ok) {
-    throw new Error(
-      (typeof data.error === "string" && data.error) ||
-        `Gagal mengunggah ${file.name}`
-    );
-  }
-
+  const uploaded = await uploadMediaFile(file, role);
   return {
-    r2Key: String(data.r2Key),
-    publicUrl: String(data.publicUrl),
-    fileName: file.name,
-    mimeType: String(data.mimeType || mimeType),
-    sizeBytes: file.size,
+    ...uploaded,
     role,
     previewUrl: URL.createObjectURL(file),
   };
@@ -297,21 +206,9 @@ export default function NewCarouselProjectPage() {
     setUploading(true);
     setError(null);
     try {
-      const mimeType = file.type || "audio/mpeg";
-      const res = await fetch("/api/uploads/direct", {
-        method: "POST",
-        headers: {
-          "Content-Type": mimeType,
-          "X-File-Name": encodeURIComponent(file.name),
-          "X-File-Scope": "bgm_audio",
-        },
-        body: file,
-      });
-      const text = await res.text();
-      const data = JSON.parse(text);
-      if (!res.ok) throw new Error(data.error || "Gagal mengunggah musik BGM");
-      setBgmCustomR2Key(String(data.r2Key));
-      setBgmCustomUrl(String(data.publicUrl));
+      const uploaded = await uploadMediaFile(file, "bgm_audio");
+      setBgmCustomR2Key(uploaded.r2Key);
+      setBgmCustomUrl(uploaded.publicUrl);
       setBgmCustomName(file.name);
       setBgmPreset("custom");
     } catch (err) {

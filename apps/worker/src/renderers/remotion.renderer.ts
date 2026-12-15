@@ -18,6 +18,20 @@ async function getRemotionBundleUrl(): Promise<string> {
     return cachedBundleServeUrl;
   }
 
+  // Di produksi (Railway Docker), komposisi sudah di-prebundle saat `docker build`
+  // sehingga menghemat ~350-400 MB RAM Webpack saat runtime!
+  const prebuiltDir =
+    process.env.REMOTION_BUNDLE_DIR ||
+    path.join(MONOREPO_ROOT, "remotion-bundle");
+  if (
+    fs.existsSync(prebuiltDir) &&
+    fs.existsSync(path.join(prebuiltDir, "index.html"))
+  ) {
+    cachedBundleServeUrl = prebuiltDir;
+    console.log("[remotion] Menggunakan pre-built bundle (0 MB Webpack RAM):", prebuiltDir);
+    return cachedBundleServeUrl;
+  }
+
   const entryPoint = path.join(
     MONOREPO_ROOT,
     "packages",
@@ -253,6 +267,14 @@ export async function renderVideoWithRemotion(params: {
       inputProps,
     });
 
+    const renderConcurrency = Math.max(
+      1,
+      Number(
+        process.env.REMOTION_CONCURRENCY ||
+          (process.env.NODE_ENV === "production" ? 1 : 2)
+      )
+    );
+
     await renderMedia({
       composition,
       serveUrl,
@@ -263,7 +285,7 @@ export async function renderVideoWithRemotion(params: {
       outputLocation: params.outputPath,
       inputProps,
       overwrite: true,
-      concurrency: 2,
+      concurrency: renderConcurrency,
       onProgress: ({ progress }) => {
         if (params.onProgress) {
           params.onProgress(progress);

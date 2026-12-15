@@ -22,6 +22,7 @@ import {
   type BrandDesignTokens,
 } from "@studio/shared";
 import { AppShell } from "@/components/AppShell";
+import { uploadMediaFile } from "@/lib/client-upload";
 
 interface BrandKitRecord {
   id: string;
@@ -39,20 +40,8 @@ async function uploadFileViaPresign(
   file: File,
   scope: "brand_source" | "brand_logo"
 ): Promise<{ r2Key: string; publicUrl: string }> {
-  const formData = new FormData();
-  formData.append("file", file);
-  formData.append("scope", scope);
-
-  const res = await fetch("/api/uploads/direct", {
-    method: "POST",
-    body: formData,
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || "Gagal upload gambar ke Cloudflare R2");
-  }
-
-  return { r2Key: data.r2Key, publicUrl: data.publicUrl };
+  const uploaded = await uploadMediaFile(file, scope);
+  return { r2Key: uploaded.r2Key, publicUrl: uploaded.publicUrl };
 }
 
 export default function BrandKitsPage() {

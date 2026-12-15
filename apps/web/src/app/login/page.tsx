@@ -51,7 +51,14 @@ export default function LoginPage() {
         }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Gagal memproses login");
+      const msg = err instanceof Error ? err.message : "Gagal memproses login";
+      if (msg.toLowerCase().includes("failed to fetch")) {
+        setError(
+          "Koneksi ke server autentikasi Supabase terputus (Failed to fetch). Coba matikan ad-blocker/VPN sementara atau ganti jaringan WiFi/seluler."
+        );
+      } else {
+        setError(msg);
+      }
     } finally {
       setLoading(false);
     }

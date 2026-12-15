@@ -53,11 +53,18 @@ COPY apps/worker apps/worker
 # Build shared package & worker TypeScript
 RUN npm run build --workspace=@studio/shared && npm run build --workspace=@studio/worker
 
+# Pre-bundle komposisi Remotion saat build image agar runtime container memakai 0 MB RAM untuk Webpack!
+ENV REMOTION_BUNDLE_DIR=/app/remotion-bundle
+RUN node apps/worker/dist/scripts/prebundle-remotion.js
+
 # Pre-download Chrome Headless Shell milik Remotion via @remotion/renderer API saat build image agar start worker instan
 RUN node -e "import('@remotion/renderer').then((m) => m.ensureBrowser())"
 
 ENV NODE_ENV=production
 ENV TEMP_DIR=/app/temp
 ENV PLAYWRIGHT_BROWSERS_PATH=/app/.playwright-browsers
+ENV REMOTION_CONCURRENCY=1
+ENV WORKER_CONCURRENCY=1
+ENV NODE_OPTIONS="--max-old-space-size=640"
 
 CMD ["npm", "run", "start", "--workspace=@studio/worker"]

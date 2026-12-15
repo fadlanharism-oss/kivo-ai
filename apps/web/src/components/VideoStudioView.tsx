@@ -33,6 +33,7 @@ import {
   sanitizeVideoBlueprint,
 } from "@studio/shared";
 import { KivoShortVideo } from "@studio/video-templates";
+import { uploadMediaFile } from "@/lib/client-upload";
 
 interface VideoStudioViewProps {
   projectId: string;
@@ -120,18 +121,7 @@ export function VideoStudioView({
     setUploadingBgm(true);
     onNotice(null);
     try {
-      const res = await fetch("/api/uploads/direct", {
-        method: "POST",
-        headers: {
-          "Content-Type": file.type || "audio/mpeg",
-          "X-File-Name": encodeURIComponent(file.name),
-          "X-File-Scope": "bgm_audio",
-        },
-        body: file,
-      });
-      const text = await res.text();
-      const data = JSON.parse(text);
-      if (!res.ok) throw new Error(data.error || "Gagal upload musik BGM");
+      const uploaded = await uploadMediaFile(file, "bgm_audio");
       stopBgmPreview();
       setBlueprint((prev) =>
         prev
@@ -140,8 +130,8 @@ export function VideoStudioView({
               audioMix: {
                 ...(prev.audioMix ?? DEFAULT_VIDEO_AUDIO_MIX),
                 bgmPreset: "custom",
-                bgmCustomUrl: String(data.publicUrl),
-                bgmCustomR2Key: String(data.r2Key),
+                bgmCustomUrl: uploaded.publicUrl,
+                bgmCustomR2Key: uploaded.r2Key,
               },
             }
           : prev

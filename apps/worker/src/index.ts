@@ -81,7 +81,13 @@ const worker = new Worker(
   },
   {
     connection,
-    concurrency: 2,
+    concurrency: Math.max(
+      1,
+      Number(
+        process.env.WORKER_CONCURRENCY ||
+          (process.env.NODE_ENV === "production" ? 1 : 2)
+      )
+    ),
     lockDuration: 300_000,
   }
 );
