@@ -1,0 +1,22 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --kivo-forest: #133827;
+  --kivo-forest-hover: #1e4b36;
+  --kivo-emerald: #1d7a4f;
+  --kivo-lime: #b9f36b;
+  --kivo-canvas: #f6f7f4;
+  --kivo-mint: #edf4ec;
+  --kivo-border: #e5e9e2;
+  --kivo-ink: #14261d;
+  --kivo-muted: #5b6f64;
+}
+
+body {
+  font-family: var(--font-plus-jakarta), ui-sans-serif, system-ui, -apple-system,
+    BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background-color: var(--kivo-canvas);
+  color: var(--kivo-ink);
+}

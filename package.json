@@ -1,0 +1,31 @@
+{
+  "name": "auto-content-studio",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Platform SaaS Otomatisasi Editing Carousel & Video untuk Instagram dan TikTok",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n WEB,WORKER -c cyan,magenta \"npm run dev:web\" \"npm run dev:worker\"",
+    "dev:web": "npm run dev --workspace=@studio/web",
+    "dev:worker": "npm run dev --workspace=@studio/worker",
+    "build:shared": "npm run build --workspace=@studio/shared",
+    "build": "npm run build:shared && npm run build --workspace=@studio/worker && npm run build --workspace=@studio/web",
+    "typecheck": "npm run build:shared && npm run typecheck --workspace=@studio/video-templates && npm run typecheck --workspace=@studio/worker && npm run typecheck --workspace=@studio/web",
+    "test:shared": "npm test --workspace=@studio/shared",
+    "test:video": "npx --workspace=@studio/worker tsx src/scripts/test-video-engine.ts",
+    "test:renderer": "cross-env PLAYWRIGHT_BROWSERS_PATH=D:\\auto-content-studio\\.playwright-browsers npm run test:renderer --workspace=@studio/worker",
+    "check:env": "npx --workspace=@studio/worker tsx src/scripts/check-env.ts",
+    "setup:r2-cors": "npx --workspace=@studio/worker tsx src/scripts/setup-r2-cors.ts",
+    "setup:playwright": "cross-env PLAYWRIGHT_BROWSERS_PATH=D:\\auto-content-studio\\.playwright-browsers npx --workspace=@studio/worker playwright install chromium",
+    "redis:up": "docker compose up -d",
+    "redis:down": "docker compose down"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "cross-env": "^7.0.3",
+    "typescript": "^5.8.2"
+  }
+}

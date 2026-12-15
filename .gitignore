@@ -1,0 +1,26 @@
+# Secrets & Environment (WAJIB diabaikan!)
+.env
+.env.*
+!.env.example
+
+# Dependencies
+node_modules/
+
+# Build outputs
+.next/
+.netlify/
+dist/
+out/
+*.tsbuildinfo
+
+# Local caches, temp render files, Playwright Chromium & Docker data (Drive D)
+temp/
+.playwright-browsers/
+.docker-data/
+test-output/
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

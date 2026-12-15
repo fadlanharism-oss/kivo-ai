@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+node_modules
+**/node_modules
+apps/web/.next
+.netlify
+dist
+**/dist
+temp
+.playwright-browsers
+.docker-data
+test-output
+*.log
