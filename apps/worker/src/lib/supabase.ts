@@ -90,3 +90,23 @@ export async function refundCreditsForJob(params: {
     console.error("[supabase] Gagal refund kredit:", error.message);
   }
 }
+
+/**
+ * Mengecek apakah user sudah menekan tombol "Batalkan" di Kivo untuk job ini.
+ */
+export async function isRenderJobCancelled(
+  renderJobId: string
+): Promise<boolean> {
+  const supabase = getSupabaseAdmin();
+  const { data } = await supabase
+    .from("render_jobs")
+    .select("status, error_message")
+    .eq("id", renderJobId)
+    .maybeSingle();
+  if (!data) return false;
+  return (
+    data.status === "failed" &&
+    typeof data.error_message === "string" &&
+    data.error_message.toLowerCase().includes("dibatalkan")
+  );
+}

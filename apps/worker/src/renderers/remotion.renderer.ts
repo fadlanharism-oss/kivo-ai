@@ -3,7 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { bundle } from "@remotion/bundler";
-import { renderMedia, selectComposition } from "@remotion/renderer";
+import {
+  makeCancelSignal,
+  renderMedia,
+  selectComposition,
+} from "@remotion/renderer";
 import { type VideoBlueprint, sanitizeVideoBlueprint } from "@studio/shared";
 import { MONOREPO_ROOT } from "../lib/env.js";
 
@@ -148,6 +152,7 @@ export async function renderVideoWithRemotion(params: {
   localVoiceoverPath?: string | null;
   localCustomBgmPath?: string | null;
   onProgress?: (progress0to1: number) => void;
+  shouldCancel?: () => Promise<boolean>;
 }): Promise<void> {
   fs.mkdirSync(path.dirname(params.outputPath), { recursive: true });
 
@@ -300,27 +305,47 @@ export async function renderVideoWithRemotion(params: {
     const renderScale =
       cleanBlueprint.exportResolution === "720p" ? 720 / 1080 : 1;
 
-    await renderMedia({
-      composition,
-      serveUrl,
-      scale: renderScale,
-      codec: "h264",
-      audioCodec: "aac",
-      pixelFormat: "yuv420p",
-      x264Preset: "veryfast",
-      crf: 23,
-      jpegQuality: 85,
-      timeoutInMilliseconds: 240_000,
-      outputLocation: params.outputPath,
-      inputProps,
-      overwrite: true,
-      concurrency: renderConcurrency,
-      onProgress: ({ progress }) => {
-        if (params.onProgress) {
-          params.onProgress(progress);
+    const { cancelSignal, cancel } = makeCancelSignal();
+    let cancelTimer: NodeJS.Timeout | null = null;
+    if (params.shouldCancel) {
+      cancelTimer = setInterval(async () => {
+        try {
+          if (await params.shouldCancel!()) {
+            console.log("[remotion] Menerima sinyal batal dari user — menghentikan renderMedia...");
+            cancel();
+          }
+        } catch {
+          // Abaikan error sementara saat polling status cancel
         }
-      },
-    });
+      }, 2500);
+    }
+
+    try {
+      await renderMedia({
+        composition,
+        serveUrl,
+        scale: renderScale,
+        cancelSignal,
+        codec: "h264",
+        audioCodec: "aac",
+        pixelFormat: "yuv420p",
+        x264Preset: "veryfast",
+        crf: 23,
+        jpegQuality: 85,
+        timeoutInMilliseconds: 240_000,
+        outputLocation: params.outputPath,
+        inputProps,
+        overwrite: true,
+        concurrency: renderConcurrency,
+        onProgress: ({ progress }) => {
+          if (params.onProgress) {
+            params.onProgress(progress);
+          }
+        },
+      });
+    } finally {
+      if (cancelTimer) clearInterval(cancelTimer);
+    }
   } finally {
     if (mediaServer) {
       await mediaServer.close();

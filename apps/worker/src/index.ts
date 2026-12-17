@@ -109,21 +109,42 @@ worker.on("failed", async (job, err) => {
   const payload = parsed.data;
 
   const maxAttempts = job.opts.attempts ?? 1;
-  const isFinalFailure = job.attemptsMade >= maxAttempts;
+  const errLower = err.message.toLowerCase();
+  const isCancelled =
+    errLower.includes("dibatalkan") || errLower.includes("cancel");
+  const isStalled = errLower.includes("stalled");
+  const isFinalFailure =
+    isCancelled || isStalled || job.attemptsMade >= maxAttempts;
+
+  if (isCancelled) {
+    return;
+  }
 
   if (isFinalFailure) {
+    const friendlyError = isStalled
+      ? "Render terhenti karena melebihi kapasitas CPU/RAM server cloud. Coba pilih resolusi 720p Cepat atau kurangi durasi video lalu export ulang."
+      : err.message;
+
     await updateRenderJob(payload.renderJobId, {
       status: "failed",
       current_step: "Gagal diproses",
-      error_message: err.message,
+      error_message: friendlyError,
       finished_at: new Date().toISOString(),
     });
 
     const supabase = getSupabaseAdmin();
     if ("projectId" in payload) {
+      const { data: existingProj } = await supabase
+        .from("projects")
+        .select("blueprint_json")
+        .eq("id", payload.projectId)
+        .maybeSingle();
       await supabase
         .from("projects")
-        .update({ status: "failed", error_message: err.message })
+        .update({
+          status: existingProj?.blueprint_json ? "ready" : "failed",
+          error_message: friendlyError,
+        })
         .eq("id", payload.projectId);
     }
     if ("brandKitId" in payload) {

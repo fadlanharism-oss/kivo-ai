@@ -29,7 +29,11 @@ import {
   prepareImageForVision,
   uploadToR2,
 } from "../lib/r2.js";
-import { getSupabaseAdmin, updateRenderJob } from "../lib/supabase.js";
+import {
+  getSupabaseAdmin,
+  isRenderJobCancelled,
+  updateRenderJob,
+} from "../lib/supabase.js";
 import { buildSyncedVoiceoverTrack } from "../lib/tts.js";
 import { renderVideoWithRemotion } from "../renderers/remotion.renderer.js";
 
@@ -826,24 +830,42 @@ ${clipCatalogText}`,
 
     let lastReportedPct = 74;
 
-    await renderVideoWithRemotion({
-      blueprint,
-      outputPath: finalMp4Path,
-      localProxyFiles,
-      localLogoPath,
-      localVoiceoverPath,
-      localCustomBgmPath,
-      onProgress: (p) => {
-        const mappedPct = 74 + Math.round(p * 20);
-        if (mappedPct >= lastReportedPct + 4) {
-          lastReportedPct = mappedPct;
-          void updateRenderJob(renderJobId, {
-            progress_pct: Math.min(94, mappedPct),
-            current_step: `Remotion merender frame video (${Math.round(p * 100)}%)...`,
-          });
-        }
-      },
-    });
+    if (await isRenderJobCancelled(renderJobId)) {
+      console.log(`[video-gen] Job ${renderJobId} dibatalkan sebelum render.`);
+      return;
+    }
+
+    try {
+      await renderVideoWithRemotion({
+        blueprint,
+        outputPath: finalMp4Path,
+        localProxyFiles,
+        localLogoPath,
+        localVoiceoverPath,
+        localCustomBgmPath,
+        shouldCancel: () => isRenderJobCancelled(renderJobId),
+        onProgress: (p) => {
+          const mappedPct = 74 + Math.round(p * 20);
+          if (mappedPct >= lastReportedPct + 4) {
+            lastReportedPct = mappedPct;
+            void updateRenderJob(renderJobId, {
+              progress_pct: Math.min(94, mappedPct),
+              current_step: `Remotion merender frame video (${Math.round(p * 100)}%)...`,
+            });
+          }
+        },
+      });
+    } catch (renderErr) {
+      if (await isRenderJobCancelled(renderJobId)) {
+        console.log(`[video-gen] Render ${renderJobId} dihentikan karena dibatalkan user.`);
+        return;
+      }
+      throw renderErr;
+    }
+
+    if (await isRenderJobCancelled(renderJobId)) {
+      return;
+    }
 
     // STEP 5: Upload MP4 Final & Thumbnail ke R2
     await updateRenderJob(renderJobId, {
@@ -1178,14 +1200,38 @@ ${JSON.stringify({
           ].slice(-25),
         });
 
+        const hasActualBlueprintChanges = Boolean(
+          revision.subtitleStyle ||
+            revision.transitionStyle ||
+            revision.bgmPreset ||
+            revision.hookOverlay ||
+            revision.ctaOverlay ||
+            (revision.clips && revision.clips.length > 0) ||
+            (revision.captions && revision.captions.length > 0) ||
+            revision.caption ||
+            (revision.hashtags && revision.hashtags.length > 0)
+        );
+
         await supabase
           .from("projects")
           .update({
             blueprint_json: blueprint,
             caption: blueprint.caption,
             hashtags: blueprint.hashtags,
+            ...(hasActualBlueprintChanges ? {} : { status: "ready", error_message: null }),
           })
           .eq("id", projectId);
+
+        // Jika AI menyatakan belum ada perubahan yang bisa diterapkan, JANGAN buang waktu render ulang MP4!
+        if (!hasActualBlueprintChanges) {
+          await updateRenderJob(renderJobId, {
+            status: "completed",
+            progress_pct: 100,
+            current_step: revision.summary,
+            finished_at: new Date().toISOString(),
+          });
+          return;
+        }
       } catch (revErr) {
         const msg =
           revErr instanceof Error ? revErr.message : "Revisi AI gagal";
@@ -1412,25 +1458,43 @@ ${JSON.stringify({
     const finalMp4Path = path.join(workDir, "final-rerender.mp4");
     let lastPct = 30;
 
-    await renderVideoWithRemotion({
-      blueprint,
-      outputPath: finalMp4Path,
-      localProxyFiles,
-      localOverlayAssets,
-      localLogoPath,
-      localVoiceoverPath,
-      localCustomBgmPath,
-      onProgress: (p) => {
-        const mapped = 30 + Math.round(p * 60);
-        if (mapped >= lastPct + 5) {
-          lastPct = mapped;
-          void updateRenderJob(renderJobId, {
-            progress_pct: Math.min(92, mapped),
-            current_step: `Remotion merender MP4 ${resLabel} (${Math.round(p * 100)}%)...`,
-          });
-        }
-      },
-    });
+    if (await isRenderJobCancelled(renderJobId)) {
+      console.log(`[video-rerender] Job ${renderJobId} dibatalkan sebelum render.`);
+      return;
+    }
+
+    try {
+      await renderVideoWithRemotion({
+        blueprint,
+        outputPath: finalMp4Path,
+        localProxyFiles,
+        localOverlayAssets,
+        localLogoPath,
+        localVoiceoverPath,
+        localCustomBgmPath,
+        shouldCancel: () => isRenderJobCancelled(renderJobId),
+        onProgress: (p) => {
+          const mapped = 30 + Math.round(p * 60);
+          if (mapped >= lastPct + 5) {
+            lastPct = mapped;
+            void updateRenderJob(renderJobId, {
+              progress_pct: Math.min(92, mapped),
+              current_step: `Remotion merender MP4 ${resLabel} (${Math.round(p * 100)}%)...`,
+            });
+          }
+        },
+      });
+    } catch (renderErr) {
+      if (await isRenderJobCancelled(renderJobId)) {
+        console.log(`[video-rerender] Render ${renderJobId} dihentikan karena dibatalkan user.`);
+        return;
+      }
+      throw renderErr;
+    }
+
+    if (await isRenderJobCancelled(renderJobId)) {
+      return;
+    }
 
     const thumbPath = path.join(workDir, "thumb.jpg");
     const hasThumb = await extractThumbnailFrame({

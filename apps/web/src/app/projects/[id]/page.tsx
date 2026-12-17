@@ -13,6 +13,7 @@ import {
   Share2,
   Link2,
   Save,
+  XCircle,
 } from "lucide-react";
 import type { CarouselBlueprint, VideoBlueprint } from "@studio/shared";
 import { AppShell } from "@/components/AppShell";
@@ -182,6 +183,28 @@ export default function ProjectDetailPage({
     }
   }
 
+  async function handleCancelProcessing() {
+    setBusyAction("cancel");
+    setNotice(null);
+    try {
+      const res = await fetch(`/api/projects/${id}/cancel`, {
+        method: "POST",
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Gagal membatalkan proses");
+      setNotice(
+        "Proses dibatalkan! Kamu bisa langsung melanjutkan edit atau memilih resolusi 720p Cepat untuk render lebih cepat."
+      );
+      await fetchProject();
+    } catch (err) {
+      setNotice(
+        err instanceof Error ? err.message : "Gagal membatalkan proses"
+      );
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
   async function handleSyncCanvaExport() {
     setBusyAction("export");
     setNotice(null);
@@ -293,16 +316,35 @@ export default function ProjectDetailPage({
 
       {/* Progres Realtime */}
       {isBusy && (
-        <div className="mt-6 rounded-2xl border border-[#CBE0CA] bg-[#EDF4EC] p-6">
-          <div className="flex items-center justify-between text-sm font-bold text-[#14261D]">
+        <div className="mt-6 rounded-2xl border border-[#CBE0CA] bg-[#EDF4EC] p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 text-sm font-bold text-[#14261D]">
             <span className="flex items-center gap-2">
-              <Loader2 className="h-4 w-4 animate-spin text-[#1D7A4F]" />
-              {data?.latestJob?.current_step ||
-                "Sedang memproses di Kivo Worker..."}
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#1D7A4F]" />
+              <span>
+                {data?.latestJob?.current_step ||
+                  "Sedang memproses di Kivo Worker..."}
+              </span>
             </span>
-            <span className="text-[#1D7A4F]">
-              {data?.latestJob?.progress_pct ?? 10}%
-            </span>
+            <div className="flex items-center gap-3">
+              <span className="text-[#1D7A4F]">
+                {data?.latestJob?.progress_pct ?? 10}%
+              </span>
+              {data && (
+                <button
+                  type="button"
+                  onClick={handleCancelProcessing}
+                  disabled={busyAction === "cancel"}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 bg-white px-3 py-1.5 text-xs font-bold text-red-700 transition hover:bg-red-50 disabled:opacity-60"
+                >
+                  {busyAction === "cancel" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <XCircle className="h-3.5 w-3.5" />
+                  )}
+                  <span>Batalkan</span>
+                </button>
+              )}
+            </div>
           </div>
           <div className="mt-3 h-2.5 w-full overflow-hidden rounded-full bg-white">
             <div
